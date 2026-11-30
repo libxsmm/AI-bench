@@ -64,7 +64,7 @@ EOF
 
 function env_and_run() {
   # OpenMP configuration for EMR (assumes numa domain is entire socket)
-  export LD_PRELOAD=/lib64/libomp.so:/usr/lib64/libtcmalloc.so:$LD_PRELOAD
+  export LD_PRELOAD=/lib64/libomp.so:/usr/lib64/libtcmalloc.so
   export OMP_NUM_THREADS=$NPROCS
   export KMP_AFFINITY=granularity=fine,compact,1,0
   export KMP_BLOCKTIME=1
@@ -89,8 +89,8 @@ function env_and_run() {
     $NUMACTL_CMD ai-bench --bench --dtype bfloat16 --gflops "$@"
   done
 
-  unset LD_PRELOAD OMP_NUM_THREADS KMP_AFFINITY \
-        KMP_BLOCKTIME NUMACTL_CMD TORCHINDUCTOR_CACHE_DIR \
+  unset LD_PRELOAD OMP_NUM_THREADS KMP_AFFINITY KMP_BLOCKTIME \
+        NUMACTL_CMD TCMALLOC_RELEASE_RATE TORCHINDUCTOR_CACHE_DIR \
         TRITON_HOME TRITON_CACHE_DIR CUDA_TILE_CACHE_DIR \
         AIBENCH_WARMUP AIBENCH_REP AIBENCH_CPU_CACHE_SIZE_MIB
 }
