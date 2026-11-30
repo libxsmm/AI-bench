@@ -9,15 +9,36 @@
 
 set -e
 
-WORKDIR="/local_scratch/dsl-paper-eval-$SLURM_JOB_ID"
+if [ -z "$SLURM_JOB_ID" ]; then
+  SLURM_JOB_ID=$(date +%s)
+  echo "SLURM_JOB_ID not set, using timestamp $SLURM_JOB_ID"
+  SLURM_JOB_PARTITION="none"
+  echo "SLURM_JOB_PARTITION not set, using $SLURM_JOB_PARTITION"
+fi
+
+if [ ! -z "$1" ] && [ -d "$1" ]; then
+  SLURM_SUBMIT_DIR=$(realpath "$1")
+  echo "Using provided submit directory $SLURM_SUBMIT_DIR"
+else
+  SLURM_SUBMIT_DIR=$(pwd)
+  echo "SLURM_SUBMIT_DIR not set, using current directory $SLURM_SUBMIT_DIR"
+fi
+
+WORKDIR="$SLURM_SUBMIT_DIR/dsl-paper-eval-$SLURM_JOB_ID"
 mkdir -p $WORKDIR
+
+# Build a fresh clone of AI-bench
+cd $WORKDIR
+git clone --recurse-submodules --branch dsl-paper-eval https://github.com/libxsmm/AI-bench.git
+cd AI-bench
+uv sync --python 3.12 --extra cpu --extra triton-cpu --extra helion-mlir --extra cutile-cpu
 
 # OpenMP configuration for EMR
 export LD_PRELOAD=/lib64/libomp.so:/usr/lib64/libtcmalloc.so:$LD_PRELOAD
-export OMP_NUM_THREADS=64
+export OMP_NUM_THREADS=$(nproc)
 export KMP_AFFINITY=granularity=fine,compact,1,0
 export KMP_BLOCKTIME=1
-export NUMACTL_CMD="numactl -m 0 -C 0-63"
+export NUMACTL_CMD="numactl -m 0 -C 0-"$((OMP_NUM_THREADS-1))
 
 # Allocate cache directories for TorchInductor and Triton in workdir
 export TORCHINDUCTOR_CACHE_DIR="$WORKDIR/ti_cache"
@@ -29,12 +50,6 @@ export CUDA_TILE_CACHE_DIR="$WORKDIR/ct_cache"
 export AIBENCH_WARMUP=100
 export AIBENCH_REP=1000
 export AIBENCH_CPU_CACHE_SIZE_MIB=5000
-
-# Build a fresh clone of AI-bench
-cd $WORKDIR
-git clone --recurse-submodules --branch dsl-paper-eval https://github.com/libxsmm/AI-bench.git
-cd AI-bench
-uv sync --python 3.12 --extra cpu --extra triton-cpu --extra helion-mlir --extra cutile-cpu
 
 # Filter problems of interest
 AIBENCH_DIR=$PWD
