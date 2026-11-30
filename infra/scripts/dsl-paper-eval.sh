@@ -30,6 +30,59 @@ if [ -z "$NPROCS" ]; then
   NPROCS=$(nproc)
 fi
 
+function env_and_run() {
+  # OpenMP configuration for EMR (assumes numa domain is entire socket)
+  export LD_PRELOAD=/lib64/libomp.so:/usr/lib64/libtcmalloc.so:$LD_PRELOAD
+  export OMP_NUM_THREADS=$NPROCS
+  export KMP_AFFINITY=granularity=fine,compact,1,0
+  export KMP_BLOCKTIME=1
+  export NUMACTL_CMD="numactl -m 0 -C 0-"$((OMP_NUM_THREADS-1))
+
+  # Allocate cache directories for TorchInductor and Triton in workdir
+  export TORCHINDUCTOR_CACHE_DIR="$WORKDIR/ti_cache"
+  export TRITON_HOME="$WORKDIR/tt_home"
+  export TRITON_CACHE_DIR="$WORKDIR/tt_cache"
+  export CUDA_TILE_CACHE_DIR="$WORKDIR/ct_cache"
+
+  # AI-bench settings
+  export AIBENCH_WARMUP=100
+  export AIBENCH_REP=1000
+  export AIBENCH_CPU_CACHE_SIZE_MIB=5000
+
+  cat << EOF
+  Running job "$@" with the following settings:
+    SLURM_JOB_PARTITION: $SLURM_JOB_PARTITION
+    HOST: $(hostname -s)
+    NO_TURBO: $(cat /sys/devices/system/cpu/intel_pstate/no_turbo)
+    LD_PRELOAD: $LD_PRELOAD
+    OMP_NUM_THREADS: $OMP_NUM_THREADS
+    KMP_AFFINITY: $KMP_AFFINITY
+    KMP_BLOCKTIME: $KMP_BLOCKTIME
+    NUMACTL_CMD: $NUMACTL_CMD
+
+    TORCHINDUCTOR_CACHE_DIR: $TORCHINDUCTOR_CACHE_DIR
+    TRITON_HOME: $TRITON_HOME
+    TRITON_CACHE_DIR: $TRITON_CACHE_DIR
+    CUDA_TILE_CACHE_DIR: $CUDA_TILE_CACHE_DIR
+
+    AIBENCH_REV: $(git rev-parse HEAD)
+    AIBENCH_WARMUP: $AIBENCH_WARMUP
+    AIBENCH_REP: $AIBENCH_REP
+    AIBENCH_CPU_CACHE_SIZE_MIB: $AIBENCH_CPU_CACHE_SIZE_MIB
+    AIBENCH_SPECS_DIR: $AIBENCH_SPECS_DIR
+
+    OUTPUT_DIR: $OUTPUT_DIR
+EOF
+
+  $NUMACTL_CMD ai-bench --bench --dtype bfloat16 --gflops "$@"
+
+  unset LD_PRELOAD OMP_NUM_THREADS KMP_AFFINITY \
+        KMP_BLOCKTIME NUMACTL_CMD TORCHINDUCTOR_CACHE_DIR \
+        TRITON_HOME TRITON_CACHE_DIR CUDA_TILE_CACHE_DIR \
+        AIBENCH_WARMUP AIBENCH_REP AIBENCH_CPU_CACHE_SIZE_MIB
+}
+
+# Prepare the work directory for this job
 WORKDIR="$SLURM_SUBMIT_DIR/dsl-paper-eval-$SLURM_JOB_ID"
 mkdir -p $WORKDIR
 
@@ -38,24 +91,6 @@ cd $WORKDIR
 git clone --recurse-submodules --branch dsl-paper-eval https://github.com/libxsmm/AI-bench.git
 cd AI-bench
 uv sync --python 3.12 --extra cpu --extra triton-cpu --extra helion-mlir --extra cutile-cpu
-
-# OpenMP configuration for EMR (assumes numa domain is entire socket)
-export LD_PRELOAD=/lib64/libomp.so:/usr/lib64/libtcmalloc.so:$LD_PRELOAD
-export OMP_NUM_THREADS=$NPROCS
-export KMP_AFFINITY=granularity=fine,compact,1,0
-export KMP_BLOCKTIME=1
-export NUMACTL_CMD="numactl -m 0 -C 0-"$((OMP_NUM_THREADS-1))
-
-# Allocate cache directories for TorchInductor and Triton in workdir
-export TORCHINDUCTOR_CACHE_DIR="$WORKDIR/ti_cache"
-export TRITON_HOME="$WORKDIR/tt_home"
-export TRITON_CACHE_DIR="$WORKDIR/tt_cache"
-export CUDA_TILE_CACHE_DIR="$WORKDIR/ct_cache"
-
-# AI-bench settings
-export AIBENCH_WARMUP=100
-export AIBENCH_REP=1000
-export AIBENCH_CPU_CACHE_SIZE_MIB=5000
 
 # Filter problems of interest
 AIBENCH_DIR=$PWD
@@ -93,54 +128,29 @@ cd $AIBENCH_DIR
 OUTPUT_DIR="$SLURM_SUBMIT_DIR/dsl-paper-eval-$SLURM_JOB_PARTITION.$SLURM_JOB_ID"
 mkdir -p $OUTPUT_DIR
 
-cat << EOF
-Running DSL paper evaluation with the following settings:
-  SLURM_JOB_PARTITION: $SLURM_JOB_PARTITION
-  HOST: $(hostname -s)
-  NO_TURBO: $(cat /sys/devices/system/cpu/intel_pstate/no_turbo)
-  LD_PRELOAD: $LD_PRELOAD
-  OMP_NUM_THREADS: $OMP_NUM_THREADS
-  KMP_AFFINITY: $KMP_AFFINITY
-  KMP_BLOCKTIME: $KMP_BLOCKTIME
-  NUMACTL_CMD: $NUMACTL_CMD
-
-  TORCHINDUCTOR_CACHE_DIR: $TORCHINDUCTOR_CACHE_DIR
-  TRITON_HOME: $TRITON_HOME
-  TRITON_CACHE_DIR: $TRITON_CACHE_DIR
-  CUDA_TILE_CACHE_DIR: $CUDA_TILE_CACHE_DIR
-
-  AIBENCH_REV: $(git rev-parse HEAD)
-  AIBENCH_WARMUP: $AIBENCH_WARMUP
-  AIBENCH_REP: $AIBENCH_REP
-  AIBENCH_CPU_CACHE_SIZE_MIB: $AIBENCH_CPU_CACHE_SIZE_MIB
-  AIBENCH_SPECS_DIR: $AIBENCH_SPECS_DIR
-
-  OUTPUT_DIR: $OUTPUT_DIR
-EOF
-
 # Enter virtual environment
 source .venv/bin/activate
 
 AIBENCH_COMMON="--bench --dtype bfloat16 --gflops"
 
 # PyTorch reference (eager mode)
-$NUMACTL_CMD ai-bench $AIBENCH_COMMON --csv "$OUTPUT_DIR/torch-eager.csv"
+env_and_run --csv "$OUTPUT_DIR/torch-eager.csv"
 
 # TorchInductor
 TORCHINDUCTOR_MAX_AUTOTUNE=0 \
-$NUMACTL_CMD ai-bench $AIBENCH_COMMON --torch-compile --csv "$OUTPUT_DIR/torch-compile.csv"
+env_and_run --torch-compile --csv "$OUTPUT_DIR/torch-compile.csv"
 TORCHINDUCTOR_MAX_AUTOTUNE=1 \
-$NUMACTL_CMD ai-bench $AIBENCH_COMMON --torch-compile --csv "$OUTPUT_DIR/torch-compile-max-autotune.csv"
+env_and_run --torch-compile --csv "$OUTPUT_DIR/torch-compile-max-autotune.csv"
 
 # Triton CPU
-$NUMACTL_CMD ai-bench $AIBENCH_COMMON --triton        --csv "$OUTPUT_DIR/triton.csv"
+env_and_run --triton        --csv "$OUTPUT_DIR/triton.csv"
 
 # Helion via MLIR
-$NUMACTL_CMD ai-bench $AIBENCH_COMMON --helion-mlir   --csv "$OUTPUT_DIR/helion-mlir.csv"
+env_and_run --helion-mlir   --csv "$OUTPUT_DIR/helion-mlir.csv"
 
 # CuTile
-$NUMACTL_CMD ai-bench $AIBENCH_COMMON --cutile        --csv "$OUTPUT_DIR/cutile.csv"
+env_and_run --cutile        --csv "$OUTPUT_DIR/cutile.csv"
 
 # MLIR - requires older torch-mlir version
 uv sync --python 3.12 --extra cpu --extra triton-cpu --extra mlir --extra cutile-cpu
-$NUMACTL_CMD ai-bench $AIBENCH_COMMON --mlir          --csv "$OUTPUT_DIR/mlir.csv"
+env_and_run --mlir          --csv "$OUTPUT_DIR/mlir.csv"
