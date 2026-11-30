@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from dataclasses import dataclass
+import gc
 import os
 import time as pytime
 import warnings
@@ -181,6 +182,7 @@ def time_cpu(
 
     idx = 0
     try:
+        gc.disable()
         with profile(activities=[ProfilerActivity.CPU], acc_events=False) as prof:
             for _ in range(rep):
                 idx = (idx + 1) % n_sets
@@ -208,6 +210,8 @@ def time_cpu(
             end = pytime.perf_counter_ns()
             fallback_times.append((end - start) / 1e3)
         times = torch.tensor(fallback_times, dtype=torch.float)
+    finally:
+        gc.enable()
 
     return _summarize(times)
 

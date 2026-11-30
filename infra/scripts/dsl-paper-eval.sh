@@ -43,6 +43,7 @@ Running benchmarks with the following settings:
   KMP_AFFINITY: $KMP_AFFINITY
   KMP_BLOCKTIME: $KMP_BLOCKTIME
   NUMACTL_CMD: $NUMACTL_CMD
+  TCMALLOC_RELEASE_RATE: $TCMALLOC_RELEASE_RATE
 
   TORCHINDUCTOR_CACHE_DIR: $TORCHINDUCTOR_CACHE_DIR
   TRITON_HOME: $TRITON_HOME
@@ -68,6 +69,7 @@ function env_and_run() {
   export KMP_AFFINITY=granularity=fine,compact,1,0
   export KMP_BLOCKTIME=1
   export NUMACTL_CMD="numactl -m 0 -C 0-"$((OMP_NUM_THREADS-1))
+  export TCMALLOC_RELEASE_RATE=0
 
   # Allocate cache directories for TorchInductor and Triton in workdir
   export TORCHINDUCTOR_CACHE_DIR="$WORKDIR/ti_cache"
