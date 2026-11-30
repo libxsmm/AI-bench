@@ -78,7 +78,7 @@ function env_and_run() {
   export CUDA_TILE_CACHE_DIR="$WORKDIR/ct_cache"
 
   # AI-bench settings
-  export AIBENCH_WARMUP=100
+  export AIBENCH_WARMUP=1000
   export AIBENCH_REP=1000
   export AIBENCH_CPU_CACHE_SIZE_MIB=5000
 
