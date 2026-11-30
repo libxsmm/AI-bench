@@ -182,6 +182,7 @@ def time_cpu(
 
     idx = 0
     try:
+        gc.collect()
         gc.disable()
         with profile(activities=[ProfilerActivity.CPU], acc_events=False) as prof:
             for _ in range(rep):
