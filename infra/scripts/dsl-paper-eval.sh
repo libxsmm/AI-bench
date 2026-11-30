@@ -85,6 +85,7 @@ function env_and_run() {
   dump_env
   # One ai-bench process per problem; all of them append to the same CSV
   for problem in "${PROBLEMS[@]}"; do
+    sleep 10
     AIBENCH_SPECS_DIR=$SPECS_ROOT/$problem \
     $NUMACTL_CMD ai-bench --bench --dtype bfloat16 --gflops "$@"
   done
