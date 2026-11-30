@@ -131,8 +131,6 @@ mkdir -p $OUTPUT_DIR
 # Enter virtual environment
 source .venv/bin/activate
 
-AIBENCH_COMMON="--bench --dtype bfloat16 --gflops"
-
 # PyTorch reference (eager mode)
 env_and_run --csv "$OUTPUT_DIR/torch-eager.csv"
 
