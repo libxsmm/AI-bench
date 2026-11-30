@@ -53,7 +53,7 @@ Running benchmarks with the following settings:
   AIBENCH_WARMUP: $AIBENCH_WARMUP
   AIBENCH_REP: $AIBENCH_REP
   AIBENCH_CPU_CACHE_SIZE_MIB: $AIBENCH_CPU_CACHE_SIZE_MIB
-  AIBENCH_SPECS_DIR: $AIBENCH_SPECS_DIR
+  SPECS_ROOT: $SPECS_ROOT (one AIBENCH_SPECS_DIR per problem)
 
   OUTPUT_DIR: $OUTPUT_DIR
 EOF
@@ -81,7 +81,11 @@ function env_and_run() {
   export AIBENCH_CPU_CACHE_SIZE_MIB=5000
 
   dump_env
-  $NUMACTL_CMD ai-bench --bench --dtype bfloat16 --gflops "$@"
+  # One ai-bench process per problem; all of them append to the same CSV
+  for problem in "${PROBLEMS[@]}"; do
+    AIBENCH_SPECS_DIR=$SPECS_ROOT/$problem \
+    $NUMACTL_CMD ai-bench --bench --dtype bfloat16 --gflops "$@"
+  done
 
   unset LD_PRELOAD OMP_NUM_THREADS KMP_AFFINITY \
         KMP_BLOCKTIME NUMACTL_CMD TORCHINDUCTOR_CACHE_DIR \
@@ -99,37 +103,40 @@ git clone --recurse-submodules --branch dsl-paper-eval https://github.com/libxsm
 cd AI-bench
 uv sync --python 3.12 --extra cpu --extra triton-cpu --extra helion-mlir --extra cutile-cpu
 
-# Filter problems of interest
+# Filter problems of interest, each into its own specs dir
 AIBENCH_DIR=$PWD
-export AIBENCH_SPECS_DIR=$AIBENCH_DIR/dsl-paper-eval-specs
-mkdir -p $AIBENCH_SPECS_DIR/KernelBench/level2
-cd problems/specs/KernelBench/level2
-cp   9_Matmul_Subtract_Multiply_ReLU.yaml         \
-    12_Gemm_Multiply_LeakyReLU.yaml               \
-    14_Gemm_Divide_Sum_Scaling.yaml               \
-    29_Matmul_Mish_Mish.yaml                      \
-    30_Gemm_GroupNorm_Hardtanh.yaml               \
-    33_Gemm_Scale_BatchNorm.yaml                  \
-    37_Matmul_Swish_Sum_GroupNorm.yaml            \
-    39_Gemm_Scale_BatchNorm.yaml                  \
-    40_Matmul_Scaling_ResidualAdd.yaml            \
-    41_Gemm_BatchNorm_GELU_ReLU.yaml              \
-    53_Gemm_Scaling_Hardtanh_GELU.yaml            \
-    56_Matmul_Sigmoid_Sum.yaml                    \
-    59_Matmul_Swish_Scaling.yaml                  \
-    62_Matmul_GroupNorm_LeakyReLU_Sum.yaml        \
-    63_Gemm_ReLU_Divide.yaml                      \
-    68_Matmul_Min_Subtract.yaml                   \
-    70_Gemm_Sigmoid_Scaling_ResidualAdd.yaml      \
-    76_Gemm_Add_ReLU.yaml                         \
-    81_Gemm_Swish_Divide_Clamp_Tanh_Clamp.yaml    \
-    86_Matmul_Divide_GELU.yaml                    \
-    88_Gemm_GroupNorm_Swish_Multiply_Swish.yaml   \
-    94_Gemm_BiasAdd_Hardtanh_Mish_GroupNorm.yaml  \
-    95_Matmul_Add_Swish_Tanh_GELU_Hardtanh.yaml   \
-    97_Matmul_BatchNorm_BiasAdd_Divide_Swish.yaml \
-    $AIBENCH_SPECS_DIR/KernelBench/level2/
-cd $AIBENCH_DIR
+SPECS_ROOT=$AIBENCH_DIR/dsl-paper-eval-specs
+PROBLEMS=(
+     9_Matmul_Subtract_Multiply_ReLU
+    12_Gemm_Multiply_LeakyReLU
+    14_Gemm_Divide_Sum_Scaling
+    29_Matmul_Mish_Mish
+    30_Gemm_GroupNorm_Hardtanh
+    33_Gemm_Scale_BatchNorm
+    37_Matmul_Swish_Sum_GroupNorm
+    39_Gemm_Scale_BatchNorm
+    40_Matmul_Scaling_ResidualAdd
+    41_Gemm_BatchNorm_GELU_ReLU
+    53_Gemm_Scaling_Hardtanh_GELU
+    56_Matmul_Sigmoid_Sum
+    59_Matmul_Swish_Scaling
+    62_Matmul_GroupNorm_LeakyReLU_Sum
+    63_Gemm_ReLU_Divide
+    68_Matmul_Min_Subtract
+    70_Gemm_Sigmoid_Scaling_ResidualAdd
+    76_Gemm_Add_ReLU
+    81_Gemm_Swish_Divide_Clamp_Tanh_Clamp
+    86_Matmul_Divide_GELU
+    88_Gemm_GroupNorm_Swish_Multiply_Swish
+    94_Gemm_BiasAdd_Hardtanh_Mish_GroupNorm
+    95_Matmul_Add_Swish_Tanh_GELU_Hardtanh
+    97_Matmul_BatchNorm_BiasAdd_Divide_Swish
+)
+for problem in "${PROBLEMS[@]}"; do
+    mkdir -p $SPECS_ROOT/$problem/KernelBench/level2
+    cp problems/specs/KernelBench/level2/$problem.yaml \
+       $SPECS_ROOT/$problem/KernelBench/level2/
+done
 
 # Create output directory
 OUTPUT_DIR="$SLURM_SUBMIT_DIR/dsl-paper-eval-$SLURM_JOB_PARTITION.$SLURM_JOB_ID"
