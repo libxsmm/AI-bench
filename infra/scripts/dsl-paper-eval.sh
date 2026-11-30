@@ -24,6 +24,12 @@ else
   echo "SLURM_SUBMIT_DIR not set, using current directory $SLURM_SUBMIT_DIR"
 fi
 
+NPROCS=$(grep "cpu cores" /proc/cpuinfo | uniq | awk '{print $4}' | head -n 1)
+if [ -z "$NPROCS" ]; then
+  echo "Failed to detect cores per socket, falling back to nproc"
+  NPROCS=$(nproc)
+fi
+
 WORKDIR="$SLURM_SUBMIT_DIR/dsl-paper-eval-$SLURM_JOB_ID"
 mkdir -p $WORKDIR
 
@@ -33,9 +39,9 @@ git clone --recurse-submodules --branch dsl-paper-eval https://github.com/libxsm
 cd AI-bench
 uv sync --python 3.12 --extra cpu --extra triton-cpu --extra helion-mlir --extra cutile-cpu
 
-# OpenMP configuration for EMR
+# OpenMP configuration for EMR (assumes numa domain is entire socket)
 export LD_PRELOAD=/lib64/libomp.so:/usr/lib64/libtcmalloc.so:$LD_PRELOAD
-export OMP_NUM_THREADS=$(nproc)
+export OMP_NUM_THREADS=$NPROCS
 export KMP_AFFINITY=granularity=fine,compact,1,0
 export KMP_BLOCKTIME=1
 export NUMACTL_CMD="numactl -m 0 -C 0-"$((OMP_NUM_THREADS-1))
