@@ -30,6 +30,37 @@ if [ -z "$NPROCS" ]; then
   NPROCS=$(nproc)
 fi
 
+DUMPED_ENV=0
+function dump_env() {
+  if [ $DUMPED_ENV -eq 0 ]; then
+cat << EOF
+Running benchmarks with the following settings:
+  SLURM_JOB_PARTITION: $SLURM_JOB_PARTITION
+  HOST: $(hostname -s)
+  NO_TURBO: $(cat /sys/devices/system/cpu/intel_pstate/no_turbo)
+  LD_PRELOAD: $LD_PRELOAD
+  OMP_NUM_THREADS: $OMP_NUM_THREADS
+  KMP_AFFINITY: $KMP_AFFINITY
+  KMP_BLOCKTIME: $KMP_BLOCKTIME
+  NUMACTL_CMD: $NUMACTL_CMD
+
+  TORCHINDUCTOR_CACHE_DIR: $TORCHINDUCTOR_CACHE_DIR
+  TRITON_HOME: $TRITON_HOME
+  TRITON_CACHE_DIR: $TRITON_CACHE_DIR
+  CUDA_TILE_CACHE_DIR: $CUDA_TILE_CACHE_DIR
+
+  AIBENCH_REV: $(git rev-parse HEAD)
+  AIBENCH_WARMUP: $AIBENCH_WARMUP
+  AIBENCH_REP: $AIBENCH_REP
+  AIBENCH_CPU_CACHE_SIZE_MIB: $AIBENCH_CPU_CACHE_SIZE_MIB
+  AIBENCH_SPECS_DIR: $AIBENCH_SPECS_DIR
+
+  OUTPUT_DIR: $OUTPUT_DIR
+EOF
+    DUMPED_ENV=1
+  fi
+}
+
 function env_and_run() {
   # OpenMP configuration for EMR (assumes numa domain is entire socket)
   export LD_PRELOAD=/lib64/libomp.so:/usr/lib64/libtcmalloc.so:$LD_PRELOAD
@@ -49,31 +80,7 @@ function env_and_run() {
   export AIBENCH_REP=1000
   export AIBENCH_CPU_CACHE_SIZE_MIB=5000
 
-  cat << EOF
-  Running job "$@" with the following settings:
-    SLURM_JOB_PARTITION: $SLURM_JOB_PARTITION
-    HOST: $(hostname -s)
-    NO_TURBO: $(cat /sys/devices/system/cpu/intel_pstate/no_turbo)
-    LD_PRELOAD: $LD_PRELOAD
-    OMP_NUM_THREADS: $OMP_NUM_THREADS
-    KMP_AFFINITY: $KMP_AFFINITY
-    KMP_BLOCKTIME: $KMP_BLOCKTIME
-    NUMACTL_CMD: $NUMACTL_CMD
-
-    TORCHINDUCTOR_CACHE_DIR: $TORCHINDUCTOR_CACHE_DIR
-    TRITON_HOME: $TRITON_HOME
-    TRITON_CACHE_DIR: $TRITON_CACHE_DIR
-    CUDA_TILE_CACHE_DIR: $CUDA_TILE_CACHE_DIR
-
-    AIBENCH_REV: $(git rev-parse HEAD)
-    AIBENCH_WARMUP: $AIBENCH_WARMUP
-    AIBENCH_REP: $AIBENCH_REP
-    AIBENCH_CPU_CACHE_SIZE_MIB: $AIBENCH_CPU_CACHE_SIZE_MIB
-    AIBENCH_SPECS_DIR: $AIBENCH_SPECS_DIR
-
-    OUTPUT_DIR: $OUTPUT_DIR
-EOF
-
+  dump_env
   $NUMACTL_CMD ai-bench --bench --dtype bfloat16 --gflops "$@"
 
   unset LD_PRELOAD OMP_NUM_THREADS KMP_AFFINITY \
@@ -150,5 +157,6 @@ env_and_run --helion-mlir   --csv "$OUTPUT_DIR/helion-mlir.csv"
 env_and_run --cutile        --csv "$OUTPUT_DIR/cutile.csv"
 
 # MLIR - requires older torch-mlir version
+echo "Running MLIR benchmarks with modified environment"
 uv sync --python 3.12 --extra cpu --extra triton-cpu --extra mlir --extra cutile-cpu
 env_and_run --mlir          --csv "$OUTPUT_DIR/mlir.csv"
