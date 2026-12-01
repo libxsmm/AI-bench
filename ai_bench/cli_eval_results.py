@@ -5,8 +5,10 @@ from pathlib import Path
 import re
 import sys
 
-from matplotlib.colors import to_rgb
+from matplotlib.legend_handler import HandlerBase
 import matplotlib.pyplot as plt
+from matplotlib.text import OffsetFrom
+from matplotlib.text import Text
 from matplotlib.ticker import AutoMinorLocator
 from matplotlib.ticker import MaxNLocator
 import numpy as np
@@ -446,6 +448,37 @@ def write_excel(run_dirs: list[Path], filenames: list[str], output: Path) -> Non
     print(f"Saved {output}")
 
 
+TFLOPS_LABEL_STYLE = dict(
+    fontsize=12,
+    bbox=dict(
+        boxstyle="round,pad=0.2", facecolor="white", edgecolor="black", linewidth=0.6
+    ),
+)
+
+
+class TextHandler(HandlerBase):
+    """Legend handle drawing a styled text instead of a marker."""
+
+    def __init__(self, text: str, **style) -> None:
+        super().__init__()
+        self.text = text
+        self.style = style
+
+    def create_artists(
+        self, legend, orig_handle, xdescent, ydescent, width, height, fontsize, trans
+    ):
+        text = Text(
+            -xdescent + width / 2,
+            -ydescent + height / 2,
+            self.text,
+            ha="center",
+            va="center",
+            transform=trans,
+            **self.style,
+        )
+        return [text]
+
+
 def plot_speedups(
     torch: pd.DataFrame,
     inductor: pd.DataFrame,
@@ -460,7 +493,7 @@ def plot_speedups(
 
     Each dataframe must have unique kernel_name values. If gflops_series is given,
     the bars of that series (0 for Torch Inductor, N for the N-th backend) are
-    labelled with their absolute GFLOPS. If hero_output is given, the same speedups
+    labelled with their absolute TFLOPS. If hero_output is given, the same speedups
     are also saved there as a single-column line chart.
     """
     if len(backends) > len(BACKEND_COLORS):
@@ -496,17 +529,17 @@ def plot_speedups(
         merged, "input_values_torch", sort_by_intensity, group_by_category
     )
 
-    def speedup_and_gflops(time_us: pd.Series) -> tuple[pd.Series, pd.Series]:
+    def speedup_and_tflops(time_us: pd.Series) -> tuple[pd.Series, pd.Series]:
         # Speedup over torch-eager = torch runtime / candidate runtime.
         speedup = merged["time_us_torch"] / time_us
         # Absolute throughput from the torch flop count divided by the runtime.
-        gflops = merged["flops_torch"] / (time_us * 1e-6) / 1e9
-        return speedup, gflops
+        tflops = merged["flops_torch"] / (time_us * 1e-6) / 1e12
+        return speedup, tflops
 
     inductor_time_us = merged["time_us_inductor"]
-    series = [(*speedup_and_gflops(inductor_time_us), "Torch Inductor", INDUCTOR_COLOR)]
+    series = [(*speedup_and_tflops(inductor_time_us), "Torch Inductor", INDUCTOR_COLOR)]
     for i, ((label, _), color) in enumerate(zip(backends, BACKEND_COLORS)):
-        series.append((*speedup_and_gflops(merged[f"time_us_{i}"]), label, color))
+        series.append((*speedup_and_tflops(merged[f"time_us_{i}"]), label, color))
 
     kernels = merged["kernel_name"].tolist()
     labels = [f"{name[: name.find('_')]}" for name in kernels]
@@ -516,27 +549,34 @@ def plot_speedups(
     bar_width = group_width / len(series)
 
     fig, ax = plt.subplots(figsize=(24, 8))
-    for i, (values, gflops, label, color) in enumerate(series):
+    group_top = np.nanmax(
+        np.column_stack([np.asarray(values, dtype=float) for values, *_ in series]),
+        axis=1,
+    )
+    for i, (values, tflops, label, color) in enumerate(series):
         y = np.asarray(values, dtype=float)
         offsets = x - group_width / 2 + (i + 0.5) * bar_width
         ax.bar(offsets, y, width=bar_width, label=label, color=color)
         if i != gflops_series:
             continue
-        luminance = np.dot(to_rgb(color), (0.299, 0.587, 0.114))
-        for xi, yi, gi in zip(offsets, y, np.asarray(gflops, dtype=float)):
+        for xi, xc, yi, top, ti in zip(
+            offsets, x, y, group_top, np.asarray(tflops, dtype=float)
+        ):
+            # Above the whole group so the label never overlaps a neighbouring bar.
             ax.annotate(
-                f"{gi:.0f}",
+                f"{ti:.3g}",
                 (xi, yi),
-                textcoords="offset points",
-                xytext=(0, -3),
-                # Aligned before rotating, to centre the digits without descender.
-                ha="right",
-                va="center_baseline",
-                rotation=90,
-                rotation_mode="anchor",
-                fontsize=9,
-                color="black" if luminance > 0.5 else "white",
+                textcoords=OffsetFrom(ax.transData, (xc, top)),
+                xytext=(0, 10),
+                ha="center",
+                va="bottom",
+                arrowprops=dict(
+                    arrowstyle="-", color="black", linewidth=0.6, shrinkA=0, shrinkB=0
+                ),
+                **TFLOPS_LABEL_STYLE,
             )
+        # Annotations do not take part in autoscaling, so leave room for them.
+        ax.margins(y=0.1)
 
     ax.axhline(1.0, color="black", linewidth=1.0, linestyle="--", alpha=0.7)
     for xi in x[::2]:
@@ -568,7 +608,15 @@ def plot_speedups(
             )
         # Make room for the category names between tick labels and axis label.
         ax.xaxis.labelpad = 34
-    ax.legend(fontsize=16)
+    handles, legend_labels = ax.get_legend_handles_labels()
+    handler_map = {}
+    if gflops_series is not None:
+        handle = object()
+        max_tflops = np.nanmax(np.asarray(series[gflops_series][1], dtype=float))
+        handler_map[handle] = TextHandler(f"{max_tflops:.3g}", **TFLOPS_LABEL_STYLE)
+        handles.append(handle)
+        legend_labels.append(f"Absolute TFLOPS of {series[gflops_series][2]}")
+    ax.legend(handles, legend_labels, handler_map=handler_map, fontsize=16)
     ax.yaxis.set_major_locator(MaxNLocator(nbins=10, steps=[1, 2, 5, 10]))
     ax.yaxis.set_minor_locator(AutoMinorLocator(2))
     ax.set_axisbelow(True)
@@ -678,7 +726,7 @@ def main() -> None:
         type=int,
         metavar="N",
         help="Label the bars of the N-th backend (in -b order, 0 for Torch Inductor) "
-        "with their absolute throughput in GFLOPS.",
+        "with their absolute throughput in TFLOPS.",
     )
     parser.add_argument(
         "-c",
