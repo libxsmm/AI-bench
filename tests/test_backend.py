@@ -1220,14 +1220,14 @@ class TestTimerFunctions:
 
         # 1 MiB view of a 2 MiB storage, including channels-last layouts.
         x = torch.randn(512 * 1024)[: 256 * 1024].reshape(shape).permute(permutation)
+        warmup = 2
         rep = 2 * n_sets + 1
-        testing.time_cpu(fn, (x, x), warmup=2, rep=rep, cache_size_mib=4)
+        testing.time_cpu(fn, (x, x), warmup=warmup, rep=rep, cache_size_mib=4)
 
-        # Sizing, then priming, then warmup on the original input, then timing.
-        untimed = calls[:1] + calls[1 + n_sets : 3 + n_sets]
-        rotated = calls[1 : 1 + n_sets] + calls[3 + n_sets :]
-        assert all(t is x for t in untimed)
-        n_calls = n_sets + rep
+        # Sizing on the original input, then priming, warmup and timing rotate.
+        assert calls[0] is x
+        rotated = calls[1:]
+        n_calls = n_sets + warmup + rep
         assert len(rotated) == n_calls
         assert [t is x for t in rotated] == [
             (i + 1) % n_sets == 0 for i in range(n_calls)
@@ -1311,11 +1311,11 @@ class TestTimerFunctions:
         rep = 6
         testing.time_cpu(fn, (x,), warmup=1, rep=rep, cache_size_mib=16)
 
-        # Priming and timed outputs share the same address cycle.
+        # Priming, warmup and timed outputs share the same address cycle.
         assert len(ptrs) == 1 + 3 + 1 + rep  # sizing, priming, warmup, timing
-        rotated = ptrs[1:4] + ptrs[5:]
+        rotated = ptrs[1:]
         assert len(set(rotated)) == 3
-        assert rotated == [rotated[i % 3] for i in range(3 + rep)]
+        assert rotated == [rotated[i % 3] for i in range(3 + 1 + rep)]
 
     def test_time_dispatcher(self):
         """Test time() dispatches to correct function based on device."""
