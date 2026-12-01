@@ -78,14 +78,14 @@ function env_and_run() {
   export CUDA_TILE_CACHE_DIR="$WORKDIR/ct_cache"
 
   # AI-bench settings
-  export AIBENCH_WARMUP=1000
+  export AIBENCH_WARMUP=2500
   export AIBENCH_REP=1000
   export AIBENCH_CPU_CACHE_SIZE_MIB=5000
 
   dump_env
   # One ai-bench process per problem; all of them append to the same CSV
   for problem in "${PROBLEMS[@]}"; do
-    sleep 10
+    sleep 25
     AIBENCH_SPECS_DIR=$SPECS_ROOT/$problem \
     $NUMACTL_CMD ai-bench --bench --dtype bfloat16 --gflops "$@"
   done

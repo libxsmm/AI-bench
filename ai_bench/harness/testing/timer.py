@@ -129,7 +129,7 @@ def time_cpu(
     Args:
         fn: Function to measure
         args: Arguments to pass to the function
-        warmup: Warmup iterations on the original arguments
+        warmup: Warmup iterations, rotated like measurements but discarded
         rep: Measurement iterations
         cache_size_mib: Logical input/output working-set target in MiB;
             0 disables rotation
@@ -150,9 +150,6 @@ def time_cpu(
     # Supress Kineto logging.
     os.environ["KINETO_LOG_LEVEL"] = "99"
 
-    for _ in range(warmup):
-        fn(*args)
-
     n_sets = 1
     if cache_size_mib > 0:
         # Output sizing is untimed.
@@ -171,6 +168,11 @@ def time_cpu(
                 f"Cache rotation needs {n_sets} sets; limit is {_MAX_ROTATION_SETS}. "
                 "Reduce cache_size_mib or use larger inputs."
             )
+        # tcmalloc-specific tweak: Ensure the heap grows enough to accommodate all sets.
+        torch.empty(n_sets * footprint, dtype=torch.uint8).zero_()
+    else:
+        # Nevertheless compile once to trigger JIT compilation, auto-tuning etc.
+        fn(*args)
 
     arg_sets = [args] + [_clone_args(args) for _ in range(n_sets - 1)]
     outs = [None] * n_sets
@@ -185,14 +187,14 @@ def time_cpu(
         gc.collect()
         gc.disable()
         with profile(activities=[ProfilerActivity.CPU], acc_events=False) as prof:
-            for _ in range(rep):
+            for _ in range(warmup + rep):
                 idx = (idx + 1) % n_sets
                 outs[idx] = None
 
                 with record_function("profiled_fn"):
                     outs[idx] = fn(*arg_sets[idx])
 
-        events = [e for e in prof.events() if e.name.startswith("profiled_fn")]
+        events = [e for e in prof.events() if e.name.startswith("profiled_fn")][warmup:]
         times = torch.tensor([e.cpu_time for e in events], dtype=torch.float)
     except RuntimeError as exc:
         # On some builds, enabling Kineto can fail when XPU profiling support is
@@ -203,14 +205,14 @@ def time_cpu(
             raise
 
         fallback_times = []
-        for _ in range(rep):
+        for _ in range(warmup + rep):
             idx = (idx + 1) % n_sets
             outs[idx] = None
             start = pytime.perf_counter_ns()
             outs[idx] = fn(*arg_sets[idx])
             end = pytime.perf_counter_ns()
             fallback_times.append((end - start) / 1e3)
-        times = torch.tensor(fallback_times, dtype=torch.float)
+        times = torch.tensor(fallback_times[warmup:], dtype=torch.float)
     finally:
         gc.enable()
 
