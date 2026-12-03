@@ -8,9 +8,7 @@ from lighthouse.pipeline import find_pipeline_file
 from lighthouse.pipeline.descriptor import Descriptor
 from lighthouse.pipeline.driver import BackendDriver
 from lighthouse.schedule.parameters import ScheduleParameters
-from lighthouse.schedule.xegpu import elemwise_schedule
 from lighthouse.schedule.xegpu import get_xegpu_pipeline
-from lighthouse.schedule.xegpu import xegpu_to_binary
 from mlir import ir
 
 from ai_bench.utils import mlir_schedules_dir
@@ -161,51 +159,8 @@ def _xpu_matmul_params_dir() -> str:
     )
 
 
-def _xpu_schedules(
-    pipeline: str | None = None,
-    parameters: ScheduleParameters | None = None,
-) -> list[ir.Module]:
-    """
-    Construct high-level problem specific schedules for XPU target.
-    The schedules lower IR to XeGPU dialect, binary generation is not included.
-
-    Args:
-        pipeline: Schedule kind.
-        parameters: Schedule parameters.
-    Returns:
-        List of transform schedules.
-    """
-    payload_func_name = "main"
-    if pipeline == "elemwise":
-        return [
-            elemwise_schedule(
-                params=parameters,
-                payload_func_name=payload_func_name,
-            )
-        ]
-    if pipeline not in ("mlp", "reduction", "attention"):
-        raise ValueError(f"Unsupported XPU schedule kind: {pipeline}")
-
-    # The XeGPU pipeline accepts parameters of a single layer.
-    # Multi-layer kernels fall back to the pipeline's inferred parameters.
-    # TODO: Pass parameters to multi-layer kernels when supported by Lighthouse.
-    layer_params = parameters[0]
-    if len(parameters) > 1:
-        _get_logger().warning(
-            "  MLIR XPU - multi-layer parameters are not supported, "
-            "using inferred parameters instead"
-        )
-        layer_params = None
-    return get_xegpu_pipeline(
-        parameters=layer_params,
-        stop_at_stage="xegpu-wg",
-        device="B70" if pipeline == "mlp" else None,
-    )
-
-
 def _compile_xpu_pipeline(
     module: ir.Module,
-    pipeline: str | None = None,
     parameters: ScheduleParameters | None = None,
     dtype: str | None = None,
     device_type: str = "cpu",
@@ -219,13 +174,22 @@ def _compile_xpu_pipeline(
         MLIR module with lowered IR.
     """
 
+    # The XeGPU pipeline accepts parameters of a single layer.
+    # Multi-layer kernels fall back to the pipeline's inferred parameters.
+    # TODO: Pass parameters to multi-layer kernels when supported by Lighthouse.
+    layer_params = parameters[0]
+    if len(parameters) > 1:
+        _get_logger().warning(
+            "  MLIR XPU - multi-layer parameters are not supported, "
+            "using inferred parameters instead"
+        )
+        layer_params = None
+
     with module.context, ir.Location.unknown():
         # Full pipeline with a common tail.
-        schedules = _xpu_schedules(pipeline=pipeline, parameters=parameters)
-        schedules.append(
-            xegpu_to_binary(
-                xegpu_op_level="workgroup",
-            )
+        schedules = get_xegpu_pipeline(
+            parameters=layer_params,
+            device="B70",
         )
         # Build the lowering pipeline from the selected YAML descriptor.
         driver = BackendDriver(module, "main", result_to_args=False, benchmark=False)
@@ -277,14 +241,12 @@ def xpu_pipeline(
     pipeline_parameters = str(
         Path(_xpu_matmul_params_dir()).joinpath(pipeline_parameters)
     )
-    logger.info(f"  MLIR XPU - schedule kind: {pipeline}")
     logger.info(f"  MLIR XPU - loading schedule parameters from: {pipeline_parameters}")
     schedule_parameters = ScheduleParameters.from_json(pipeline_parameters)
     # Clone module to avoid mutating the original in case of failure.
     payload = _clone_module(module)
     return _compile_xpu_pipeline(
         payload,
-        pipeline=pipeline,
         parameters=schedule_parameters,
         dtype=dtype,
         device_type="xpu",
