@@ -2,7 +2,7 @@ import torch.nn as nn
 
 
 class Model(nn.Module):
-    mlir_pipeline = "mlp"
+    mlir_pipeline = "default"
     pipeline_parameters = "kb_params_level3-3.json"
 
     def __init__(self, input_size, hidden_layer_sizes, output_size):
