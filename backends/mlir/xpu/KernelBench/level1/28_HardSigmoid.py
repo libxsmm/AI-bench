@@ -8,7 +8,7 @@ class Model(nn.Module):
     """
 
     # Currently, there is no dedicated XPU eltwise pipeline.
-    mlir_pipeline = "elemwise"
+    mlir_pipeline = "default"
     pipeline_parameters = "kb_params_level1-28.json"
 
     def __init__(self):

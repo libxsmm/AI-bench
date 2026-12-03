@@ -7,7 +7,7 @@ class Model(nn.Module):
     Model implementing the pattern "Gemm_Sigmoid_Scaling_ResidualAdd".
     """
 
-    mlir_pipeline = "mlp"
+    mlir_pipeline = "default"
     pipeline_parameters = "kb_params_level2-70.json"
 
     def __init__(self, input_size, hidden_size, scaling_factor):

@@ -6,7 +6,7 @@ class Model(nn.Module):
     Simple model that performs a Gemm, multiplies the result, and applies LeakyReLU.
     """
 
-    mlir_pipeline = "mlp"
+    mlir_pipeline = "default"
     pipeline_parameters = "kb_params_level2-12.json"
 
     def __init__(self, in_features, out_features, multiplier, negative_slope):
