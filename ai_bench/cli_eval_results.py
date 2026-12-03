@@ -42,7 +42,6 @@ def arithmetic_intensity(input_values: str) -> float:
 
 
 TORCH_CSV = "torch-eager.csv"
-COMPILE_CSV = "torch-compile.csv"
 COMPILE_MAX_AT_CSV = "torch-compile-max-autotune.csv"
 REL_STD_WARN_PCT = 5.0
 MEAN_MEDIAN_WARN_PCT = 1.0
@@ -278,25 +277,6 @@ def average_runs(
     averaged = first.copy()
     averaged["time_us"] = mean
     return averaged.reset_index()
-
-
-def best_of(first: pd.DataFrame, second: pd.DataFrame) -> pd.DataFrame:
-    """Per kernel, the row of whichever frame has the lower mean runtime."""
-    if set(first["kernel_name"]) != set(second["kernel_name"]):
-        raise ValueError("cannot pick the best of differing kernel sets")
-    first = first.set_index("kernel_name")
-    second = second.set_index("kernel_name").loc[first.index]
-    for column in ("input_values", "dtype"):
-        expected = first[column]
-        actual = second[column]
-        if column == "input_values":
-            expected = expected.map(json.loads)
-            actual = actual.map(json.loads)
-        if not actual.equals(expected):
-            raise ValueError(f"cannot pick the best of frames with differing {column}")
-    second_wins = second["time_us"] < first["time_us"]
-    best = pd.concat([first[~second_wins], second[second_wins]])
-    return best.loc[first.index].reset_index()
 
 
 def _tex_escape(kernel_name: str) -> str:
@@ -771,12 +751,10 @@ def main() -> None:
         parser.error(f"--absolute must be between 0 and {len(args.backend)}")
     warnings: list[str] = []
     try:
-        torch, compile_, compile_max_at = (
+        torch, inductor = (
             average_runs(args.directories, filename, warnings, args.verbose)
-            for filename in (TORCH_CSV, COMPILE_CSV, COMPILE_MAX_AT_CSV)
+            for filename in (TORCH_CSV, COMPILE_MAX_AT_CSV)
         )
-        # Best of compile and compile max-autotune per kernel.
-        inductor = best_of(compile_, compile_max_at)
         backend_frames = [
             (label, average_runs(args.directories, filename, warnings, args.verbose))
             for label, filename in args.backend
@@ -809,7 +787,6 @@ def main() -> None:
                 args.directories,
                 [
                     TORCH_CSV,
-                    COMPILE_CSV,
                     COMPILE_MAX_AT_CSV,
                     *(filename for _, filename in args.backend),
                 ],
