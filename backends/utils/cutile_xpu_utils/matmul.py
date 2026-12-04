@@ -1,39 +1,56 @@
 from functools import cache
 from functools import lru_cache
-from typing import Annotated
+from typing import NamedTuple
 
 import cuda.tile as ct
 import torch
 
+from .common import ConstInt
+from .common import StaticArray
+from .common import block_io_cols
+from .common import block_io_operand
+from .common import device_limits
+from .common import mma_fp32
 from .elementwise import round_to_dtype
-
-ConstInt = ct.Constant[int]
-StaticArray = Annotated[ct.Array, ct.ArrayAnnotation(static_shape_dims=(0, 1))]
 
 TILE_K = 32
 GROUP_M = 4
+UNROLL_K = 8
+SPLIT_TK = 128
+MIN_SPLITS = 8
 
 
-def _mma_fp32(a, b, acc):
-    """Use a three-part BF16 split and retain products through second order."""
-    a_hi = a.astype(ct.bfloat16)
-    b_hi = b.astype(ct.bfloat16)
-    a_residual = a - a_hi.astype(ct.float32)
-    b_residual = b - b_hi.astype(ct.float32)
-    a_mid = a_residual.astype(ct.bfloat16)
-    b_mid = b_residual.astype(ct.bfloat16)
-    a_lo = (a_residual - a_mid.astype(ct.float32)).astype(ct.bfloat16)
-    b_lo = (b_residual - b_mid.astype(ct.float32)).astype(ct.bfloat16)
-    acc = ct.mma(a_lo, b_hi, acc)
-    acc = ct.mma(a_hi, b_lo, acc)
-    acc = ct.mma(a_mid, b_mid, acc)
-    acc = ct.mma(a_mid, b_hi, acc)
-    acc = ct.mma(a_hi, b_mid, acc)
-    return ct.mma(a_hi, b_hi, acc)
+class TileConfig(NamedTuple):
+    """Output tile, K step, work-group size and traversal of a GEMM launch."""
+
+    tm: int
+    tn: int
+    tk: int
+    threads: int
+    group_m: int = GROUP_M
+    unroll_k: int = 1
 
 
-@lru_cache()
-def _make_matmul_kernel(post_op, post_op_args):
+STREAMING = TileConfig(256, 256, TILE_K, 512)
+SHORT_K = TileConfig(32, 256, TILE_K, 64)
+
+
+def _mma_step(A, B, acc, bm, bn, k, tm, tn, tk, transpose_rhs):
+    a = ct.load(A, (bm, k), (tm, tk), padding_mode=ct.PaddingMode.ZERO)
+    if transpose_rhs:
+        weight = ct.load(B, (bn, k), (tn, tk), padding_mode=ct.PaddingMode.ZERO)
+        b = ct.transpose(weight, 0, 1)
+    else:
+        b = ct.load(B, (k, bn), (tk, tn), padding_mode=ct.PaddingMode.ZERO)
+    if A.dtype == ct.float32:
+        acc = mma_fp32(a, b, acc)
+    else:
+        acc = ct.mma(a, b, acc)
+    return acc
+
+
+@lru_cache
+def _make_matmul_kernel(post_op, post_op_args, unroll_k):
     @ct.kernel
     def kernel(
         A: StaticArray,
@@ -45,28 +62,26 @@ def _make_matmul_kernel(post_op, post_op_args):
         tn: ConstInt,
         tk: ConstInt,
         group_m: ConstInt,
+        transpose_rhs: ct.Constant[bool],
     ):
         M = A.shape[0]
-        N = B.shape[1]
+        N = C.shape[1]
         bid = ct.bid(0)
         in_group = group_m * ct.cdiv(N, tn)
         first_m = (bid // in_group) * group_m
         size_m = min(ct.cdiv(M, tm) - first_m, group_m)
         bm = first_m + bid % size_m
         bn = (bid % in_group) // size_m
-
         acc = ct.full((tm, tn), 0, dtype=ct.float32)
-        for k in range(ct.num_tiles(A, axis=1, shape=(tm, tk))):
-            a = ct.load(
-                A, index=(bm, k), shape=(tm, tk), padding_mode=ct.PaddingMode.ZERO
-            )
-            b = ct.load(
-                B, index=(k, bn), shape=(tk, tn), padding_mode=ct.PaddingMode.ZERO
-            )
-            if A.dtype == ct.float32:
-                acc = _mma_fp32(a, b, acc)
-            else:
-                acc = ct.mma(a, b, acc)
+        k_tiles = ct.num_tiles(A, axis=1, shape=(tm, tk))
+        if unroll_k > 1:
+            for block in range(k_tiles // unroll_k):
+                for step in ct.static_iter(range(unroll_k)):
+                    k = block * unroll_k + step
+                    acc = _mma_step(A, B, acc, bm, bn, k, tm, tn, tk, transpose_rhs)
+        else:
+            for k in range(k_tiles):
+                acc = _mma_step(A, B, acc, bm, bn, k, tm, tn, tk, transpose_rhs)
         if has_bias:
             bias_tile = ct.load(bias, (bn,), (tn,), padding_mode=ct.PaddingMode.ZERO)
             acc = acc + ct.astype(bias_tile, ct.float32)
@@ -88,72 +103,116 @@ def _matmul_partials(
     splits: ConstInt,
 ):
     row, col, part = ct.bid(0), ct.bid(1), ct.bid(2)
-    num_k_tiles = ct.cdiv(A.shape[1], tk)
-    part_tiles = ct.cdiv(num_k_tiles, splits)
-    start = part * part_tiles
-    end = start + part_tiles
-    if num_k_tiles % splits:
-        end = min(end, num_k_tiles)
+    k_tiles = ct.cdiv(A.shape[1], tk)
+    part_tiles = ct.cdiv(k_tiles, splits)
     acc = ct.full((tm, tn), 0, dtype=ct.float32)
-    for tile in range(start, end):
-        left = ct.load(A, (row, tile), (tm, tk), padding_mode=ct.PaddingMode.ZERO)
-        right = ct.load(B, (tile, col), (tk, tn), padding_mode=ct.PaddingMode.ZERO)
-        acc = ct.mma(left, right, acc)
+    for k in range(part * part_tiles, min((part + 1) * part_tiles, k_tiles)):
+        acc = _mma_step(A, B, acc, row, col, k, tm, tn, tk, False)
     ct.store(partials, (part * ct.cdiv(A.shape[0], tm) + row, col), acc)
 
 
 @ct.kernel
 def _matmul_reduce_partials(
-    partials: StaticArray, output: StaticArray, splits: ConstInt
+    partials: StaticArray,
+    output: StaticArray,
+    tm: ConstInt,
+    tn: ConstInt,
+    splits: ConstInt,
 ):
     row, col = ct.bid(0), ct.bid(1)
-    stride = partials.shape[0] // (splits * 16)
-    acc = ct.full((16, 32), 0, dtype=ct.float32)
+    stride = partials.shape[0] // (splits * tm)
+    acc = ct.full((tm, tn), 0, dtype=ct.float32)
     for part in range(splits):
-        acc += ct.load(partials, (part * stride + row, col), (16, 32))
+        acc += ct.load(partials, (part * stride + row, col), (tm, tn))
     ct.store(output, (row, col), acc.astype(output.dtype))
 
 
-def _cdiv(a: int, b: int) -> int:
-    return -(-a // b)
-
-
-def _block_io_cols(cols: int, elem_bytes: int) -> int:
-    """Return a width of at least 32 bytes and a multiple of the 16-byte pitch alignment."""
-    return max(_cdiv(cols * elem_bytes, 16) * 16, 32) // elem_bytes
-
-
-def _block_io_operand(t: torch.Tensor, cols: int) -> torch.Tensor:
-    """Returns t, or a zero-padded copy with `cols` columns if t is not 2D-block legal."""
-    pitch = t.stride(0) * t.element_size()
-    if (
-        t.shape[1] == cols
-        and t.stride(1) == 1
-        and pitch % 16 == 0
-        and t.data_ptr() % 64 == 0
-    ):
-        return t
-    if t.shape[1] == cols:
-        return t.clone(memory_format=torch.contiguous_format)
-    padded = t.new_zeros((t.shape[0], cols))
-    padded[:, : t.shape[1]] = t
-    return padded
+def _transposed(t: torch.Tensor) -> bool:
+    return t.stride(0) == 1 and t.stride(1) > 1
 
 
 @cache
-def _device_limits(index: int) -> tuple[int, int]:
-    props = torch.xpu.get_device_properties(index)
-    return props.gpu_subslice_count, props.last_level_cache_size
+def _select_config(
+    M: int,
+    N: int,
+    K: int,
+    dtype: torch.dtype,
+    device: torch.device,
+    *,
+    transpose_rhs: bool,
+    transposed_lhs: bool,
+    plain: bool,
+) -> TileConfig:
+    """Pick GEMM tiles; a tile is split over threads/16 subgroups. Tuned on B70."""
+    xe_cores, l2_bytes = device_limits(device)
+    elem = dtype.itemsize
+    wide_tk = 128 // elem
+    operand_bytes = (M * K + K * N) * elem
+    narrow = plain and elem == 2
+    if transpose_rhs and M <= 128 and min(K, N) >= 2048:
+        if max(K, N) <= 4096:
+            return TileConfig(32, 64, 128, 32)
+        return TileConfig(128, 128, TILE_K, 128)
+    if (
+        narrow
+        and not transpose_rhs
+        and K <= 2 * TILE_K
+        and M % 32 == N % 256 == K % TILE_K == 0
+        and (M + N) * K * elem <= l2_bytes <= M * N * elem // 4
+    ):
+        return SHORT_K
+    if (
+        narrow
+        and K >= 2048
+        and transposed_lhs != transpose_rhs
+        and 3 * xe_cores <= 2 * ct.cdiv(M, 128) * ct.cdiv(N, 256) <= 4 * xe_cores
+    ):
+        if (
+            transposed_lhs
+            and M % 128 == N % 256 == K % (2 * wide_tk) == 0
+            and operand_bytes <= 5 * l2_bytes // 4
+        ):
+            return TileConfig(128, 256, 2 * wide_tk, 256, group_m=1)
+        if (
+            transpose_rhs
+            and M % 256 == N % 128 == K % TILE_K == 0
+            and operand_bytes <= l2_bytes
+        ):
+            return TileConfig(256, 128, TILE_K, 256)
+    if narrow and not transpose_rhs and K >= wide_tk:
+        if operand_bytes >= l2_bytes:
+            if ct.cdiv(M, 128) * ct.cdiv(N, 512) >= xe_cores:
+                # Lost 15-30% at K=8448 and K=16384 on B70.
+                if (
+                    dtype == torch.bfloat16
+                    and not transposed_lhs
+                    and K == 128 * wide_tk
+                    and M % (128 * GROUP_M) == N % 512 == 0
+                    and N >= 8 * 512
+                    and 3 * xe_cores <= (M // 128) * (N // 512) <= 5 * xe_cores
+                ):
+                    return TileConfig(128, 512, 2 * wide_tk, 512, group_m=1)
+                return TileConfig(128, 512, wide_tk, 512)
+        elif ct.cdiv(M, 128) * ct.cdiv(N, 256) >= 2 * xe_cores:
+            if N % 256:
+                return TileConfig(128, 128, wide_tk, 128)
+            if K >= 2 * wide_tk:
+                return TileConfig(128, 256, 2 * wide_tk, 256, group_m=1)
+            return TileConfig(128, 256, wide_tk, 256)
+        elif ct.cdiv(M, 64) * ct.cdiv(N, 128) >= xe_cores:
+            return TileConfig(64, 128, TILE_K, 128)
+    if operand_bytes > l2_bytes:
+        return STREAMING
+    if ct.cdiv(M, 128) * ct.cdiv(N, 512) >= xe_cores:
+        return TileConfig(128, 512, TILE_K, 512)
+    return TileConfig(128, 256, TILE_K, 256)
 
 
-def _tile_config(M: int, N: int, K: int, A: torch.Tensor) -> tuple[int, int, int]:
-    """Returns (tm, tn, block_threads); a tile is split over block_threads/16 subgroups."""
-    xe_cores, l2_bytes = _device_limits(A.device.index or 0)
-    if (M * K + K * N) * A.element_size() > l2_bytes:
-        return 256, 256, 512
-    if _cdiv(M, 128) * _cdiv(N, 512) >= xe_cores:
-        return 128, 512, 512
-    return 128, 256, 256
+def _launch(stream, kernel, A, B, C, bias, cfg: TileConfig, transpose_rhs: bool):
+    grid = (ct.cdiv(A.shape[0], cfg.tm) * ct.cdiv(C.shape[1], cfg.tn), 1, 1)
+    has_bias = bias is not None
+    args = (A, B, C, bias if has_bias else C, has_bias, cfg.tm, cfg.tn, cfg.tk)
+    ct.launch(stream, grid, kernel, (*args, cfg.group_m, transpose_rhs))
 
 
 def _matmul(
@@ -162,78 +221,80 @@ def _matmul(
     bias: torch.Tensor | None,
     post_op,
     post_op_args: tuple,
+    *,
+    transpose_rhs: bool,
+    prefer_unrolled_k: bool = False,
 ) -> torch.Tensor:
     M, K = A.shape
-    _, N = B.shape
-    elem = A.element_size()
-    A = _block_io_operand(A, _block_io_cols(K, elem))
-    B = _block_io_operand(B, _block_io_cols(N, elem))
-    C = torch.empty((M, B.shape[1]), dtype=A.dtype, device=A.device)
-    tm, tn, threads = _tile_config(M, N, K, A)
-    grid = (_cdiv(M, tm) * _cdiv(C.shape[1], tn), 1, 1)
-    with ct.backend_options({"block_threads": threads}):
-        ct.launch(
-            torch.xpu.current_stream(),
-            grid,
-            _make_matmul_kernel(post_op, post_op_args),
-            (
-                A,
-                B,
-                C,
-                bias if bias is not None else C,
-                bias is not None,
-                tm,
-                tn,
-                TILE_K,
-                GROUP_M,
-            ),
-        )
-    return C if C.shape[1] == N else C[:, :N]
-
-
-def matmul(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
-    """Multiply rank-2 XPU tensors, using a BF16 split approximation for FP32."""
-    return _matmul(A, B, None, None, ())
-
-
-def matmul_split_k(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
-    """Use split-K for long, underfilled FP16/BF16 GEMMs with bounded scratch."""
-    M, K = A.shape
-    inner, N = B.shape
-    if (
-        A.dtype not in (torch.float16, torch.bfloat16)
-        or A.dtype != B.dtype
-        or K != inner
-        or not M
-        or not N
-    ):
-        return matmul(A, B)
-    tm, tn, tk, threads = 64, 128, 128, 128
-    splits = min(32, K // (16 * tk))
-    if splits < 8:
-        return matmul(A, B)
-
-    default_tm, default_tn, _ = _tile_config(M, N, K, A)
-    xe_cores, _ = _device_limits(A.device.index or 0)
-    if _cdiv(M, default_tm) * _cdiv(N, default_tn) >= xe_cores:
-        return matmul(A, B)
-
-    elem = A.element_size()
-    output_cols = _block_io_cols(N, elem)
-    grid_m = _cdiv(M, tm)
-    grid_n = _cdiv(output_cols, tn)
-    partial_rows, partial_cols = splits * grid_m * tm, grid_n * tn
-    if partial_rows * partial_cols * 4 > 8 * 1024**2:
-        return matmul(A, B)
-
-    A = _block_io_operand(A, _block_io_cols(K, elem))
-    B = _block_io_operand(B, output_cols)
-    partials = torch.empty(
-        (partial_rows, partial_cols), dtype=torch.float32, device=A.device
+    N = B.shape[0 if transpose_rhs else 1]
+    cfg = _select_config(
+        M,
+        N,
+        K,
+        A.dtype,
+        A.device,
+        transpose_rhs=transpose_rhs,
+        transposed_lhs=_transposed(A),
+        plain=bias is None and post_op is None,
     )
+    # Unrolling lost at 128 K tiles, beyond 256 and on heavier epilogues (B70).
+    if (
+        prefer_unrolled_k
+        and A.element_size() == 2
+        and cfg == STREAMING
+        and K == 256 * TILE_K
+        and M % cfg.tm == N % cfg.tn == 0
+    ):
+        cfg = cfg._replace(unroll_k=UNROLL_K)
+    elem = A.element_size()
+    k_cols = block_io_cols(K, elem)
+    n_cols = block_io_cols(N, elem)
+    A = block_io_operand(A, k_cols)
+    B = block_io_operand(B, k_cols if transpose_rhs else n_cols)
+    C = torch.empty((M, n_cols), dtype=A.dtype, device=A.device)
+    kernel = _make_matmul_kernel(post_op, post_op_args, cfg.unroll_k)
+    options = {"block_threads": cfg.threads}
+    if cfg == SHORT_K or cfg.unroll_k > 1:
+        # Both schedules are only selected for full tiles.
+        options["assume_in_bounds"] = True
+    with ct.backend_options(options):
+        _launch(torch.xpu.current_stream(), kernel, A, B, C, bias, cfg, transpose_rhs)
+    return C if n_cols == N else C[:, :N]
+
+
+def _matmul_split_k(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor | None:
+    """Split K over work-groups of a long GEMM that underfills the device."""
+    M, K = A.shape
+    N = B.shape[1]
+    tm, tn, tk = 64, 128, SPLIT_TK
+    splits = min(32, K // (16 * tk))
+    if splits < MIN_SPLITS:
+        return None
+    xe_cores, l2_bytes = device_limits(A.device)
+    cfg = _select_config(
+        M,
+        N,
+        K,
+        A.dtype,
+        A.device,
+        transpose_rhs=False,
+        transposed_lhs=_transposed(A),
+        plain=True,
+    )
+    if ct.cdiv(M, cfg.tm) * ct.cdiv(N, cfg.tn) >= xe_cores:
+        return None
+    elem = A.element_size()
+    output_cols = block_io_cols(N, elem)
+    grid_m, grid_n = ct.cdiv(M, tm), ct.cdiv(output_cols, tn)
+    partials_shape = (splits * grid_m * tm, grid_n * tn)
+    if partials_shape[0] * partials_shape[1] * 4 > l2_bytes:
+        return None
+    A = block_io_operand(A, block_io_cols(K, elem))
+    B = block_io_operand(B, output_cols)
+    partials = torch.empty(partials_shape, dtype=torch.float32, device=A.device)
     output = torch.empty((M, output_cols), dtype=A.dtype, device=A.device)
-    stream = torch.xpu.current_stream(A.device)
-    with ct.backend_options({"block_threads": threads}):
+    stream = torch.xpu.current_stream()
+    with ct.backend_options({"block_threads": 128}):
         ct.launch(
             stream,
             (grid_m, grid_n, splits),
@@ -243,11 +304,24 @@ def matmul_split_k(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor:
     with ct.backend_options({"block_threads": 16}):
         ct.launch(
             stream,
-            (_cdiv(M, 16), _cdiv(output_cols, 32), 1),
+            (ct.cdiv(M, 16), ct.cdiv(output_cols, 32), 1),
             _matmul_reduce_partials,
-            (partials, output, splits),
+            (partials, output, 16, 32, splits),
         )
     return output if output_cols == N else output[:, :N]
+
+
+def matmul(
+    A: torch.Tensor, B: torch.Tensor, *, transpose_rhs: bool = False
+) -> torch.Tensor:
+    """Multiply rank-2 tensors; transpose_rhs interprets B as (N, K)."""
+    if (
+        not transpose_rhs
+        and A.shape[1] >= MIN_SPLITS * 16 * SPLIT_TK
+        and (C := _matmul_split_k(A, B)) is not None
+    ):
+        return C
+    return _matmul(A, B, None, None, (), transpose_rhs=transpose_rhs)
 
 
 def linear(
@@ -256,8 +330,31 @@ def linear(
     *,
     post_op=None,
     post_op_args: tuple = (),
+    prefer_unrolled_k: bool = False,
 ) -> torch.Tensor:
     """Fuse post_op(rounded_fp32_tile, output_dtype, static_args) before storing."""
     rows = x.reshape(-1, x.shape[-1])
-    result = _matmul(rows, layer.weight.T, layer.bias, post_op, post_op_args)
+    result = _matmul(
+        rows,
+        layer.weight,
+        layer.bias,
+        post_op,
+        post_op_args,
+        transpose_rhs=True,
+        prefer_unrolled_k=prefer_unrolled_k,
+    )
     return result.reshape(*x.shape[:-1], layer.out_features)
+
+
+def launch_linears(stream, post_op, cfg: TileConfig, calls) -> None:
+    """Launch equally shaped (rows, layer, output) linears in one options scope."""
+    kernel = _make_matmul_kernel(post_op, (), cfg.unroll_k)
+    rows, _, output = calls[0]
+    grid = (ct.cdiv(rows.shape[0], cfg.tm) * ct.cdiv(output.shape[1], cfg.tn), 1, 1)
+    tiles = (cfg.tm, cfg.tn, cfg.tk, cfg.group_m, True)
+    with ct.backend_options({"block_threads": cfg.threads}):
+        for rows, layer, output in calls:
+            bias = layer.bias
+            has_bias = bias is not None
+            args = (rows, layer.weight, output, bias if has_bias else output, has_bias)
+            ct.launch(stream, grid, kernel, (*args, *tiles))

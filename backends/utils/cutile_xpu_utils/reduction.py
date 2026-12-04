@@ -1,18 +1,24 @@
 import cuda.tile as ct
 import torch
 
-from .matmul import StaticArray
-from .matmul import _block_io_cols
-from .matmul import _block_io_operand
+from .common import StaticArray
+from .common import block_io_cols
+from .common import block_io_operand
 
 
-def _load_rows(X, row, chunk, height, size, width, padding):
+def _load_rows(X, row, chunk, height, size):
     values = ct.load(
         X, index=(row, chunk), shape=(height, size), padding_mode=ct.PaddingMode.ZERO
     )
-    values = ct.astype(values, ct.float32)
-    cols = chunk * size + ct.arange(size, dtype=ct.int32)
-    return ct.where(cols < width, values, padding)
+    return ct.astype(values, ct.float32)
+
+
+def _load_logits(X, row, chunk, height, size, width):
+    values = _load_rows(X, row, chunk, height, size)
+    if width % size:
+        cols = chunk * size + ct.arange(size, dtype=ct.int32)
+        values = ct.where(cols < width, values, -float("inf"))
+    return values
 
 
 @ct.kernel
@@ -27,7 +33,7 @@ def _softmax_kernel(
     row = ct.bid(0)
     chunks = ct.cdiv(width, size)
     if chunks == 1:
-        values = _load_rows(X, row, 0, height, size, width, -float("inf"))
+        values = _load_logits(X, row, 0, height, size, width)
         centered = values - ct.max(values, axis=1, keepdims=True)
         exp = ct.exp(centered)
         total = ct.sum(exp, axis=1, keepdims=True)
@@ -39,12 +45,12 @@ def _softmax_kernel(
     else:
         maxes = ct.full((height, size), -float("inf"), ct.float32)
         for chunk in range(chunks):
-            values = _load_rows(X, row, chunk, height, size, width, -float("inf"))
+            values = _load_logits(X, row, chunk, height, size, width)
             maxes = ct.maximum(maxes, values, propagate_nan=True)
         row_max = ct.max(maxes, axis=1, keepdims=True)
         sums = ct.full((height, size), 0, ct.float32)
         for chunk in range(chunks):
-            values = _load_rows(X, row, chunk, height, size, width, -float("inf"))
+            values = _load_logits(X, row, chunk, height, size, width)
             sums = sums + ct.exp(values - row_max)
         total = ct.sum(sums, axis=1, keepdims=True)
         if log:
@@ -52,7 +58,7 @@ def _softmax_kernel(
         else:
             norm = 1.0 / total
         for chunk in range(chunks):
-            values = _load_rows(X, row, chunk, height, size, width, -float("inf"))
+            values = _load_logits(X, row, chunk, height, size, width)
             centered = values - row_max
             if log:
                 out = centered - norm
@@ -74,7 +80,7 @@ def _norm_kernel(
     chunks = ct.cdiv(width, size)
     sums = ct.full((height, size), 0.0, ct.float32)
     for chunk in range(chunks):
-        values = _load_rows(X, row, chunk, height, size, width, 0.0)
+        values = _load_rows(X, row, chunk, height, size)
         if l2:
             sums = sums + values * values
         else:
@@ -86,7 +92,7 @@ def _norm_kernel(
         denominator = total / width
     denominator = ct.astype(ct.astype(denominator, X.dtype), ct.float32)
     for chunk in range(chunks):
-        values = _load_rows(X, row, chunk, height, size, width, 0.0)
+        values = _load_rows(X, row, chunk, height, size)
         ct.store(Y, index=(row, chunk), tile=ct.astype(values / denominator, Y.dtype))
 
 
@@ -96,7 +102,7 @@ def _apply_rows(kernel, x: torch.Tensor, dim: int, mode: bool) -> torch.Tensor:
     moved = x.movedim(dim, -1)
     width = moved.shape[-1]
     rows = moved.reshape(-1, width)
-    padded = _block_io_operand(rows, _block_io_cols(width, x.element_size()))
+    padded = block_io_operand(rows, block_io_cols(width, x.element_size()))
     out = torch.empty_like(padded)
     height = 8
     with ct.backend_options({"block_threads": 128}):

@@ -1,4 +1,4 @@
-from backends.utils.cutile_xpu_utils.reduction import norm
+from cutile_xpu_utils.reduction import norm
 import torch
 from torch import nn
 

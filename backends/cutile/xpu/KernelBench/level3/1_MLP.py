@@ -1,3 +1,5 @@
-from backends.utils.cutile_xpu_utils.mlp import MLP as Model
+from cutile_xpu_utils.mlp import MLP
 
-__all__ = ["Model"]
+
+class Model(MLP):
+    pass

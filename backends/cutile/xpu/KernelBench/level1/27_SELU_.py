@@ -1,12 +1,11 @@
-from backends.utils.cutile_xpu_utils.elementwise import expm1
-from backends.utils.cutile_xpu_utils.elementwise import unary
 import cuda.tile as ct
+from cutile_xpu_utils.elementwise import expm1
+from cutile_xpu_utils.elementwise import unary
 import torch
 from torch import nn
 
 
-def _selu(value):
-    value = ct.astype(value, ct.float32)
+def _selu(value, _dtype, _args):
     activated = ct.where(value > 0.0, value, 1.6732632423543772 * expm1(value))
     return 1.0507009873554805 * activated
 

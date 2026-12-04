@@ -1,12 +1,18 @@
-from backends.utils.cutile_xpu_utils import linear
-from backends.utils.cutile_xpu_utils.elementwise import round_to_dtype
-from backends.utils.cutile_xpu_utils.elementwise import softplus
 import cuda.tile as ct
+from cutile_xpu_utils import linear
+from cutile_xpu_utils.elementwise import round_to_dtype
 from torch import nn
 
 
 def _mish(value):
-    return value * ct.tanh(softplus(value))
+    """Evaluate tanh(softplus(value)) with exp(-abs(value)) to avoid overflow."""
+    exp_abs = ct.exp2(-ct.abs(value) * 1.4426950408889634)
+    exp_sq = exp_abs * exp_abs
+    exp_twice = 2.0 * exp_abs
+    negative = value < 0.0
+    numerator = ct.where(negative, exp_sq + exp_twice, 1.0 + exp_twice)
+    denominator = numerator + ct.where(negative, 2.0, 2.0 * exp_sq)
+    return value * (numerator / denominator)
 
 
 def _mish_twice(value, dtype, _args):

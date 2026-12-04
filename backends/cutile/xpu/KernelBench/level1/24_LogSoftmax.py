@@ -1,4 +1,4 @@
-from backends.utils.cutile_xpu_utils.reduction import softmax
+from cutile_xpu_utils.reduction import softmax
 import torch
 from torch import nn
 

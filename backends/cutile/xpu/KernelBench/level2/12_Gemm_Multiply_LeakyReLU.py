@@ -1,6 +1,6 @@
-from backends.utils.cutile_xpu_utils import linear
-from backends.utils.cutile_xpu_utils.elementwise import leaky_relu
-from backends.utils.cutile_xpu_utils.elementwise import round_to_dtype
+from cutile_xpu_utils import linear
+from cutile_xpu_utils.elementwise import leaky_relu
+from cutile_xpu_utils.elementwise import round_to_dtype
 from torch import nn
 
 
@@ -23,4 +23,5 @@ class Model(nn.Module):
             self.gemm,
             post_op=_multiply_leaky_relu,
             post_op_args=(self.multiplier, self.leaky_relu.negative_slope),
+            prefer_unrolled_k=True,
         )

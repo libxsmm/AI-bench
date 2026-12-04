@@ -1,17 +1,12 @@
-from functools import lru_cache
-
-from backends.utils.cutile_xpu_utils.elementwise import leaky_relu
-from backends.utils.cutile_xpu_utils.elementwise import unary
+from cutile_xpu_utils.elementwise import leaky_relu
+from cutile_xpu_utils.elementwise import unary
 import torch
 from torch import nn
 
 
-@lru_cache()
-def _make_transform(negative_slope):
-    def transform(value):
-        return leaky_relu(value, negative_slope)
-
-    return transform
+def _leaky_relu(value, _dtype, args):
+    (negative_slope,) = args
+    return leaky_relu(value, negative_slope)
 
 
 class Model(nn.Module):
@@ -20,4 +15,4 @@ class Model(nn.Module):
         self.negative_slope = negative_slope
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return unary(x, _make_transform(self.negative_slope))
+        return unary(x, _leaky_relu, (self.negative_slope,))

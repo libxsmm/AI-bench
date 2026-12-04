@@ -1,5 +1,5 @@
-from backends.utils.cutile_xpu_utils import linear
-from backends.utils.cutile_xpu_utils.elementwise import relu
+from cutile_xpu_utils import linear
+from cutile_xpu_utils.elementwise import relu
 from torch import nn
 
 
@@ -16,5 +16,9 @@ class Model(nn.Module):
 
     def forward(self, x):
         return linear(
-            x, self.linear, post_op=_relu_divide, post_op_args=(self.divisor,)
+            x,
+            self.linear,
+            post_op=_relu_divide,
+            post_op_args=(self.divisor,),
+            prefer_unrolled_k=True,
         )

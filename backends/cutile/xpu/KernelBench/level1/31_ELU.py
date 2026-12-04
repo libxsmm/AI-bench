@@ -1,19 +1,13 @@
-from functools import lru_cache
-
-from backends.utils.cutile_xpu_utils.elementwise import expm1
-from backends.utils.cutile_xpu_utils.elementwise import unary
 import cuda.tile as ct
+from cutile_xpu_utils.elementwise import expm1
+from cutile_xpu_utils.elementwise import unary
 import torch
 from torch import nn
 
 
-@lru_cache()
-def _make_transform(alpha):
-    def transform(value):
-        value = ct.astype(value, ct.float32)
-        return ct.where(value > 0.0, value, alpha * expm1(value))
-
-    return transform
+def _elu(value, _dtype, args):
+    (alpha,) = args
+    return ct.where(value > 0.0, value, alpha * expm1(value))
 
 
 class Model(nn.Module):
@@ -22,4 +16,4 @@ class Model(nn.Module):
         self.alpha = alpha
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return unary(x, _make_transform(self.alpha))
+        return unary(x, _elu, (self.alpha,))

@@ -1,6 +1,6 @@
-from backends.utils.cutile_xpu_utils import linear
-from backends.utils.cutile_xpu_utils.elementwise import relu
-from backends.utils.cutile_xpu_utils.elementwise import round_to_dtype
+from cutile_xpu_utils import linear
+from cutile_xpu_utils.elementwise import relu
+from cutile_xpu_utils.elementwise import round_to_dtype
 from torch import nn
 
 

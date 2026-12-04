@@ -10,7 +10,7 @@ A benchmarking framework for evaluating AI kernel implementations across multipl
 | | PyTorch | Triton | CuTile | Helion | MLIR | Helion-MLIR | Gluon | SYCL |
 |:---:|:---|:---|:---|:---|:---|:---|:---|:---|
 | **CPU** | ✅ | ✅<sup>1</sup> | ✅<sup>4</sup> | ❌ | ✅<sup>2</sup> | ✅<sup>2, 3</sup> | ❌ | ❌ |
-| **XPU** | ✅ | ✅ | ❌ | ✅ | ✅<sup>2</sup>* | ❌ | ✅ | ✅ |
+| **XPU** | ✅ | ✅ | ⚠️<sup>4</sup> | ✅ | ✅<sup>2</sup>* | ❌ | ✅ | ✅ |
 | **CUDA** | ✅ | ✅ | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ |
 
 ✅ - Supported ⚠️ - Partially implemented ❌ - Unsupported
@@ -59,6 +59,9 @@ uv sync --python 3.12 --extra cutile-cpu
 # CPU + CuTile and Triton-CPU backends
 uv sync --python 3.12 --extra cutile-cpu --extra triton-cpu
 
+# XPU + CuTile helpers (also requires an XPU-capable cuTile build, see below)
+uv sync --python 3.12 --extra xpu --extra cutile-xpu
+
 # CPU + MLIR backend
 uv sync --extra cpu --extra mlir
 
@@ -84,6 +87,23 @@ ai-bench-compare --backends cutile --variant bench-cpu \
 Triton-specific environment variables are not needed for `--backends cutile`.
 Use `MLIR_ENABLE_DUMP=1` (without a leading underscore) for TileIR lowering
 dumps, and `CUDA_TILE_CACHE_DIR=off` to disable CuTile's disk cache.
+
+### CuTile XPU installation and runtime
+
+CuTile XPU support is experimental and requires an XPU-capable build of
+`cuda-tile` and the Intel GPU runtime. Follow the [XPU build guide](https://github.com/libxsmm/cutile-python/blob/xpu/backends/xpu/README.md)
+to build the compiler, then install that build into the AI-bench environment
+after syncing the `xpu` and `cutile-xpu` extras. For example, install a wheel
+built for XPU with:
+
+```bash
+uv pip install --python .venv/bin/python --no-deps /path/to/xpu/cuda_tile-*.whl
+uv run --no-sync ai-bench --xpu --cutile
+```
+
+The CPU wheel in the default package feed does not provide the XPU compiler.
+A regular `uv sync` may remove the separately installed compiler; use
+`uv sync --inexact` to preserve it. The XPU CI script does this automatically.
 
 ## Usage
 
