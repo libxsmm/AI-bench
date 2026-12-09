@@ -105,6 +105,12 @@ The CPU wheel in the default package feed does not provide the XPU compiler.
 A regular `uv sync` may remove the separately installed compiler; use
 `uv sync --inexact` to preserve it. The XPU CI script does this automatically.
 
+Selected kernel launches use `prefetch="auto"` with a prefetch-enabled cuTile
+XPU build. cuTile times candidates on the first launch of each specialization
+and reuses the selected policy across processes when its disk cache is enabled.
+Set `CUTILE_XPU_PREFETCH=off` to force the stock pipeline, or set
+`CUTILE_XPU_PREFETCH_REPORT=1` to show the selected policy.
+
 ## Usage
 
 ### Command Line Interface

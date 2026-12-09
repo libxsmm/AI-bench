@@ -1,6 +1,7 @@
 import cuda.tile as ct
 from cutile_xpu_utils import linear
 from cutile_xpu_utils.elementwise import round_to_dtype
+from torch import bfloat16
 from torch import nn
 
 
@@ -25,4 +26,6 @@ class Model(nn.Module):
         self.linear = nn.Linear(in_features, out_features)
 
     def forward(self, x):
-        return linear(x, self.linear, post_op=_mish_twice)
+        return linear(
+            x, self.linear, post_op=_mish_twice, autotune_prefetch=x.dtype == bfloat16
+        )

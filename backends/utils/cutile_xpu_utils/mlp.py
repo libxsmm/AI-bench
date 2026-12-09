@@ -36,24 +36,41 @@ def _is_narrow_chain(rows, hidden, last) -> bool:
     )
 
 
-def _narrow_chain(rows, hidden, last):
+def _narrow_chain(rows, hidden, last, *, autotune_prefetch=False):
     """Reuse two hidden buffers and one launch configuration per layer group."""
     rows = block_io_operand(rows, rows.shape[1])
     current = rows.new_empty((rows.shape[0], hidden[0].out_features))
     spare = rows.new_empty(current.shape)
     output = rows.new_empty((rows.shape[0], last.out_features))
     stream = torch.xpu.current_stream()
-    launch_linears(stream, _relu_post_op, _FIRST, [(rows, hidden[0], current)])
+    autotune_fp16 = autotune_prefetch and rows.dtype == torch.float16
+    launch_linears(
+        stream,
+        _relu_post_op,
+        _FIRST,
+        [(rows, hidden[0], current)],
+        autotune_prefetch=autotune_fp16,
+    )
     calls = []
     for layer in hidden[1:]:
         calls.append((current, layer, spare))
         current, spare = spare, current
-    launch_linears(stream, _relu_post_op, _MIDDLE, calls)
-    launch_linears(stream, None, _LAST, [(current, last, output)])
+    launch_linears(
+        stream, _relu_post_op, _MIDDLE, calls, autotune_prefetch=autotune_fp16
+    )
+    launch_linears(
+        stream,
+        None,
+        _LAST,
+        [(current, last, output)],
+        autotune_prefetch=autotune_prefetch,
+    )
     return output
 
 
 class MLP(nn.Module):
+    autotune_narrow_prefetch = False
+
     def __init__(self, input_size, layer_sizes, output_size):
         super().__init__()
         layers = []
@@ -67,7 +84,9 @@ class MLP(nn.Module):
         *hidden, last = list(self.network)[::2]
         rows = x.reshape(-1, x.shape[-1])
         if hidden and _is_narrow_chain(rows, hidden, last):
-            output = _narrow_chain(rows, hidden, last)
+            output = _narrow_chain(
+                rows, hidden, last, autotune_prefetch=self.autotune_narrow_prefetch
+            )
             return output.reshape(*x.shape[:-1], last.out_features)
         for layer in hidden:
             x = linear(x, layer, post_op=_relu_post_op)

@@ -1,5 +1,6 @@
 from cutile_xpu_utils import linear
 from cutile_xpu_utils.elementwise import round_to_dtype
+from torch import bfloat16
 from torch import nn
 
 
@@ -20,4 +21,5 @@ class Model(nn.Module):
             self.matmul,
             post_op=_scale_residual,
             post_op_args=(self.scaling_factor,),
+            autotune_prefetch=x.dtype == bfloat16,
         )

@@ -66,4 +66,6 @@ class Model(nn.Module):
 
     def forward(self, x):
         post_op = POST_OPS.get(x.dtype, _swish_tanh)
-        return linear(x, self.gemm, post_op=post_op)
+        return linear(
+            x, self.gemm, post_op=post_op, autotune_prefetch=x.dtype == torch.bfloat16
+        )

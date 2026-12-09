@@ -9,4 +9,6 @@ class Model(nn.Module):
         self.dim = dim
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return softmax(x, dim=self.dim, log=True)
+        return softmax(
+            x, dim=self.dim, log=True, autotune_prefetch=x.dtype == torch.float32
+        )

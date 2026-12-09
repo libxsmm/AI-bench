@@ -5,4 +5,4 @@ from torch import nn
 
 class Model(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return norm(x, dim=1)
+        return norm(x, dim=1, autotune_prefetch=x.dtype == torch.float32)

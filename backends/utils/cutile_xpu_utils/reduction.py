@@ -4,6 +4,7 @@ import torch
 from .common import StaticArray
 from .common import block_io_cols
 from .common import block_io_operand
+from .common import enable_prefetch_autotuning
 
 
 def _load_rows(X, row, chunk, height, size):
@@ -96,7 +97,9 @@ def _norm_kernel(
         ct.store(Y, index=(row, chunk), tile=ct.astype(values / denominator, Y.dtype))
 
 
-def _apply_rows(kernel, x: torch.Tensor, dim: int, mode: bool) -> torch.Tensor:
+def _apply_rows(
+    kernel, x: torch.Tensor, dim: int, mode: bool, *, autotune_prefetch: bool = False
+) -> torch.Tensor:
     if not x.numel():
         return torch.empty_like(x)
     moved = x.movedim(dim, -1)
@@ -105,7 +108,10 @@ def _apply_rows(kernel, x: torch.Tensor, dim: int, mode: bool) -> torch.Tensor:
     padded = block_io_operand(rows, block_io_cols(width, x.element_size()))
     out = torch.empty_like(padded)
     height = 8
-    with ct.backend_options({"block_threads": 128}):
+    options = {"block_threads": 128}
+    if autotune_prefetch:
+        enable_prefetch_autotuning(options)
+    with ct.backend_options(options):
         ct.launch(
             torch.xpu.current_stream(),
             (ct.cdiv(rows.shape[0], height), 1, 1),
@@ -115,9 +121,15 @@ def _apply_rows(kernel, x: torch.Tensor, dim: int, mode: bool) -> torch.Tensor:
     return out[:, :width].reshape(moved.shape).movedim(-1, dim)
 
 
-def softmax(x: torch.Tensor, dim: int, *, log: bool = False) -> torch.Tensor:
-    return _apply_rows(_softmax_kernel, x, dim, log)
+def softmax(
+    x: torch.Tensor, dim: int, *, log: bool = False, autotune_prefetch: bool = False
+) -> torch.Tensor:
+    return _apply_rows(
+        _softmax_kernel, x, dim, log, autotune_prefetch=autotune_prefetch
+    )
 
 
-def norm(x: torch.Tensor, dim: int, *, l2: bool = False) -> torch.Tensor:
-    return _apply_rows(_norm_kernel, x, dim, l2)
+def norm(
+    x: torch.Tensor, dim: int, *, l2: bool = False, autotune_prefetch: bool = False
+) -> torch.Tensor:
+    return _apply_rows(_norm_kernel, x, dim, l2, autotune_prefetch=autotune_prefetch)

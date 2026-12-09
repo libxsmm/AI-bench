@@ -21,4 +21,7 @@ class Model(nn.Module):
             post_op=_relu_divide,
             post_op_args=(self.divisor,),
             prefer_unrolled_k=True,
+            prefetch_lookahead=(2, 1),
+            load_tile_a=(32, 16),
+            prefetch_tiles=((16, 16), (32, 16)),
         )

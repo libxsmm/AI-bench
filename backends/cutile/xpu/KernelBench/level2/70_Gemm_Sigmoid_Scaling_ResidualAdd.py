@@ -1,6 +1,7 @@
 from cutile_xpu_utils import linear
 from cutile_xpu_utils.elementwise import round_to_dtype
 from cutile_xpu_utils.elementwise import sigmoid
+from torch import bfloat16
 from torch import nn
 
 
@@ -22,4 +23,8 @@ class Model(nn.Module):
             self.gemm,
             post_op=_sigmoid_scale_residual,
             post_op_args=(self.scaling_factor,),
+            autotune_prefetch=x.dtype == bfloat16,
+            prefetch_lookahead=(1, 1),
+            load_tile_a=(32, 16),
+            prefetch_tiles=((16, 16), (16, 16)),
         )

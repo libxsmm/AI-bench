@@ -1,5 +1,7 @@
 from functools import cache
 from functools import lru_cache
+from importlib import import_module
+import os
 from typing import NamedTuple
 
 import cuda.tile as ct
@@ -10,6 +12,7 @@ from .common import StaticArray
 from .common import block_io_cols
 from .common import block_io_operand
 from .common import device_limits
+from .common import enable_prefetch_autotuning
 from .common import mma_fp32
 from .elementwise import round_to_dtype
 
@@ -29,19 +32,28 @@ class TileConfig(NamedTuple):
     threads: int
     group_m: int = GROUP_M
     unroll_k: int = 1
+    grid_2d: bool = False
+    subgroup_tile: tuple[int, int] | None = None
 
 
 STREAMING = TileConfig(256, 256, TILE_K, 512)
 SHORT_K = TileConfig(32, 256, TILE_K, 64)
+PREFETCHED = TileConfig(
+    256, 256, TILE_K, 512, group_m=1, grid_2d=True, subgroup_tile=(32, 64)
+)
 
 
-def _mma_step(A, B, acc, bm, bn, k, tm, tn, tk, transpose_rhs):
-    a = ct.load(A, (bm, k), (tm, tk), padding_mode=ct.PaddingMode.ZERO)
+def _mma_step(A, B, acc, bm, bn, k, tm, tn, tk, transpose_rhs, transpose_lhs=False):
+    if not transpose_lhs:
+        a = ct.load(A, (bm, k), (tm, tk), padding_mode=ct.PaddingMode.ZERO)
     if transpose_rhs:
         weight = ct.load(B, (bn, k), (tn, tk), padding_mode=ct.PaddingMode.ZERO)
         b = ct.transpose(weight, 0, 1)
     else:
         b = ct.load(B, (k, bn), (tk, tn), padding_mode=ct.PaddingMode.ZERO)
+    if transpose_lhs:
+        tile = ct.load(A, (k, bm), (tk, tm), padding_mode=ct.PaddingMode.ZERO)
+        a = ct.transpose(tile, 0, 1)
     if A.dtype == ct.float32:
         acc = mma_fp32(a, b, acc)
     else:
@@ -50,7 +62,9 @@ def _mma_step(A, B, acc, bm, bn, k, tm, tn, tk, transpose_rhs):
 
 
 @lru_cache
-def _make_matmul_kernel(post_op, post_op_args, unroll_k):
+def _make_matmul_kernel(
+    post_op, post_op_args, unroll_k, grid_2d=False, transpose_lhs=False
+):
     @ct.kernel
     def kernel(
         A: StaticArray,
@@ -64,24 +78,34 @@ def _make_matmul_kernel(post_op, post_op_args, unroll_k):
         group_m: ConstInt,
         transpose_rhs: ct.Constant[bool],
     ):
-        M = A.shape[0]
-        N = C.shape[1]
-        bid = ct.bid(0)
-        in_group = group_m * ct.cdiv(N, tn)
-        first_m = (bid // in_group) * group_m
-        size_m = min(ct.cdiv(M, tm) - first_m, group_m)
-        bm = first_m + bid % size_m
-        bn = (bid % in_group) // size_m
+        if grid_2d:
+            bm, bn = ct.bid(0), ct.bid(1)
+        else:
+            M = C.shape[0]
+            N = C.shape[1]
+            bid = ct.bid(0)
+            in_group = group_m * ct.cdiv(N, tn)
+            first_m = (bid // in_group) * group_m
+            size_m = min(ct.cdiv(M, tm) - first_m, group_m)
+            bm = first_m + bid % size_m
+            bn = (bid % in_group) // size_m
         acc = ct.full((tm, tn), 0, dtype=ct.float32)
-        k_tiles = ct.num_tiles(A, axis=1, shape=(tm, tk))
+        if transpose_lhs:
+            k_tiles = ct.num_tiles(A, axis=0, shape=(tk, tm))
+        else:
+            k_tiles = ct.num_tiles(A, axis=1, shape=(tm, tk))
         if unroll_k > 1:
             for block in range(k_tiles // unroll_k):
                 for step in ct.static_iter(range(unroll_k)):
                     k = block * unroll_k + step
-                    acc = _mma_step(A, B, acc, bm, bn, k, tm, tn, tk, transpose_rhs)
+                    acc = _mma_step(
+                        A, B, acc, bm, bn, k, tm, tn, tk, transpose_rhs, transpose_lhs
+                    )
         else:
             for k in range(k_tiles):
-                acc = _mma_step(A, B, acc, bm, bn, k, tm, tn, tk, transpose_rhs)
+                acc = _mma_step(
+                    A, B, acc, bm, bn, k, tm, tn, tk, transpose_rhs, transpose_lhs
+                )
         if has_bias:
             bias_tile = ct.load(bias, (bn,), (tn,), padding_mode=ct.PaddingMode.ZERO)
             acc = acc + ct.astype(bias_tile, ct.float32)
@@ -209,7 +233,8 @@ def _select_config(
 
 
 def _launch(stream, kernel, A, B, C, bias, cfg: TileConfig, transpose_rhs: bool):
-    grid = (ct.cdiv(A.shape[0], cfg.tm) * ct.cdiv(C.shape[1], cfg.tn), 1, 1)
+    tiles_m, tiles_n = ct.cdiv(C.shape[0], cfg.tm), ct.cdiv(C.shape[1], cfg.tn)
+    grid = (tiles_m, tiles_n, 1) if cfg.grid_2d else (tiles_m * tiles_n, 1, 1)
     has_bias = bias is not None
     args = (A, B, C, bias if has_bias else C, has_bias, cfg.tm, cfg.tn, cfg.tk)
     ct.launch(stream, grid, kernel, (*args, cfg.group_m, transpose_rhs))
@@ -224,10 +249,15 @@ def _matmul(
     *,
     transpose_rhs: bool,
     prefer_unrolled_k: bool = False,
+    autotune_prefetch: bool = False,
+    tile_config: TileConfig | None = None,
+    prefetch_lookahead: tuple[int, int] | None = None,
+    load_tile_a: tuple[int, int] | None = None,
+    prefetch_tiles: tuple[tuple[int, int], tuple[int, int]] | None = None,
 ) -> torch.Tensor:
     M, K = A.shape
     N = B.shape[0 if transpose_rhs else 1]
-    cfg = _select_config(
+    cfg = tile_config or _select_config(
         M,
         N,
         K,
@@ -237,6 +267,33 @@ def _matmul(
         transposed_lhs=_transposed(A),
         plain=bias is None and post_op is None,
     )
+    transpose_lhs = False
+    if (
+        tile_config is None
+        and ((bias is None and post_op is None) or prefetch_lookahead is not None)
+        and A.dtype == B.dtype == torch.bfloat16
+        and os.getenv("CUTILE_XPU_PREFETCH") == "auto"
+        and B.is_contiguous()
+    ):
+        tm, tn, tk = PREFETCHED[:3]
+        xe_cores, l2_bytes = device_limits(A.device)
+        streaming_rows = (
+            min(M, N) if transpose_rhs and prefetch_lookahead is None else N
+        )
+        if (
+            M % tm == N % tn == K % tk == 0
+            and K >= 32 * tk
+            and B.shape[1 if transpose_rhs else 0] == K
+            and (M // tm) * (N // tn) >= 2 * xe_cores
+            and streaming_rows * K * B.element_size() > l2_bytes
+            and (A.is_contiguous() or (not transpose_rhs and A.T.is_contiguous()))
+        ):
+            chip = os.getenv("CUTILE_XPU_ARCH")
+            if not chip:
+                chip = import_module("cuda.tile._backends.xpu")._detected_chip()
+            if chip == "bmg":
+                cfg = PREFETCHED
+                transpose_lhs = not A.is_contiguous()
     # Unrolling lost at 128 K tiles, beyond 256 and on heavier epilogues (B70).
     if (
         prefer_unrolled_k
@@ -249,14 +306,32 @@ def _matmul(
     elem = A.element_size()
     k_cols = block_io_cols(K, elem)
     n_cols = block_io_cols(N, elem)
-    A = block_io_operand(A, k_cols)
+    A = block_io_operand(A.T, M) if transpose_lhs else block_io_operand(A, k_cols)
     B = block_io_operand(B, k_cols if transpose_rhs else n_cols)
     C = torch.empty((M, n_cols), dtype=A.dtype, device=A.device)
-    kernel = _make_matmul_kernel(post_op, post_op_args, cfg.unroll_k)
+    kernel = _make_matmul_kernel(
+        post_op, post_op_args, cfg.unroll_k, cfg.grid_2d, transpose_lhs
+    )
     options = {"block_threads": cfg.threads}
+    if cfg.subgroup_tile is not None:
+        options["xegpu_layout"] = {
+            "subgroup_tile": cfg.subgroup_tile,
+            "load_tiles": {} if load_tile_a is None else {0: load_tile_a},
+            "prefetch_tiles": {}
+            if prefetch_tiles is None
+            else dict(enumerate(prefetch_tiles)),
+        }
+    if cfg is PREFETCHED:
+        ahead_a, ahead_b = prefetch_lookahead or (
+            1 if transpose_lhs or transpose_rhs else 2,
+            1,
+        )
+        options["prefetch"] = {0: ahead_a, 1: ahead_b}
     if cfg == SHORT_K or cfg.unroll_k > 1:
         # Both schedules are only selected for full tiles.
         options["assume_in_bounds"] = True
+    if autotune_prefetch or (cfg == SHORT_K and K > cfg.tk):
+        enable_prefetch_autotuning(options)
     with ct.backend_options(options):
         _launch(torch.xpu.current_stream(), kernel, A, B, C, bias, cfg, transpose_rhs)
     return C if n_cols == N else C[:, :N]
@@ -312,16 +387,31 @@ def _matmul_split_k(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor | None:
 
 
 def matmul(
-    A: torch.Tensor, B: torch.Tensor, *, transpose_rhs: bool = False
+    A: torch.Tensor,
+    B: torch.Tensor,
+    *,
+    transpose_rhs: bool = False,
+    autotune_prefetch: bool = False,
+    tile_config: TileConfig | None = None,
 ) -> torch.Tensor:
     """Multiply rank-2 tensors; transpose_rhs interprets B as (N, K)."""
     if (
-        not transpose_rhs
+        tile_config is None
+        and not transpose_rhs
         and A.shape[1] >= MIN_SPLITS * 16 * SPLIT_TK
         and (C := _matmul_split_k(A, B)) is not None
     ):
         return C
-    return _matmul(A, B, None, None, (), transpose_rhs=transpose_rhs)
+    return _matmul(
+        A,
+        B,
+        None,
+        None,
+        (),
+        transpose_rhs=transpose_rhs,
+        autotune_prefetch=autotune_prefetch,
+        tile_config=tile_config,
+    )
 
 
 def linear(
@@ -331,6 +421,10 @@ def linear(
     post_op=None,
     post_op_args: tuple = (),
     prefer_unrolled_k: bool = False,
+    autotune_prefetch: bool = False,
+    prefetch_lookahead: tuple[int, int] | None = None,
+    load_tile_a: tuple[int, int] | None = None,
+    prefetch_tiles: tuple[tuple[int, int], tuple[int, int]] | None = None,
 ) -> torch.Tensor:
     """Fuse post_op(rounded_fp32_tile, output_dtype, static_args) before storing."""
     rows = x.reshape(-1, x.shape[-1])
@@ -342,17 +436,26 @@ def linear(
         post_op_args,
         transpose_rhs=True,
         prefer_unrolled_k=prefer_unrolled_k,
+        autotune_prefetch=autotune_prefetch,
+        prefetch_lookahead=prefetch_lookahead,
+        load_tile_a=load_tile_a,
+        prefetch_tiles=prefetch_tiles,
     )
     return result.reshape(*x.shape[:-1], layer.out_features)
 
 
-def launch_linears(stream, post_op, cfg: TileConfig, calls) -> None:
+def launch_linears(
+    stream, post_op, cfg: TileConfig, calls, *, autotune_prefetch: bool = False
+) -> None:
     """Launch equally shaped (rows, layer, output) linears in one options scope."""
     kernel = _make_matmul_kernel(post_op, (), cfg.unroll_k)
     rows, _, output = calls[0]
     grid = (ct.cdiv(rows.shape[0], cfg.tm) * ct.cdiv(output.shape[1], cfg.tn), 1, 1)
     tiles = (cfg.tm, cfg.tn, cfg.tk, cfg.group_m, True)
-    with ct.backend_options({"block_threads": cfg.threads}):
+    options = {"block_threads": cfg.threads}
+    if autotune_prefetch:
+        enable_prefetch_autotuning(options)
+    with ct.backend_options(options):
         for rows, layer, output in calls:
             bias = layer.bias
             has_bias = bias is not None

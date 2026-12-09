@@ -1,4 +1,5 @@
 from functools import cache
+import os
 from typing import Annotated
 
 import cuda.tile as ct
@@ -13,6 +14,11 @@ def device_limits(device: torch.device) -> tuple[int, int]:
     """Returns the Xe-core count and last-level cache bytes."""
     props = torch.xpu.get_device_properties(device.index or 0)
     return props.gpu_subslice_count, props.last_level_cache_size
+
+
+def enable_prefetch_autotuning(options) -> None:
+    if not os.environ.get("CUTILE_XPU_PREFETCH"):
+        options["prefetch"] = "auto"
 
 
 def block_io_cols(cols: int, elem_bytes: int) -> int:
