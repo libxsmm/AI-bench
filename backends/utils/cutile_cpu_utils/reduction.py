@@ -1,7 +1,6 @@
 import functools
 
 import cuda.tile as ct
-
 from shared_cpu_utils import output_pool
 
 ct.set_backend("cpu")

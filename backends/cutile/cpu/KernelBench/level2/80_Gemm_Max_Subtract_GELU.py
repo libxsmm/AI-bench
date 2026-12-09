@@ -8,9 +8,8 @@ from cutile_cpu_utils import gelu
 from cutile_cpu_utils import pack_weights_for_sfc_matmul
 from cutile_cpu_utils import reduce_first_dim
 from cutile_cpu_utils import sfc_matmul
-import torch.nn as nn
-
 from shared_cpu_utils import output_pool
+import torch.nn as nn
 
 ct.set_backend("cpu")
 

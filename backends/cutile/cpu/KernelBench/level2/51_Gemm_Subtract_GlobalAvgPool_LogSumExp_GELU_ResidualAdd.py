@@ -7,10 +7,9 @@ import cuda.tile as ct
 from cutile_cpu_utils import gelu
 from cutile_cpu_utils import pack_weights_for_sfc_matmul
 from cutile_cpu_utils import sfc_matmul
+from shared_cpu_utils import output_pool
 import torch
 import torch.nn as nn
-
-from shared_cpu_utils import output_pool
 
 ct.set_backend("cpu")
 ConstInt = ct.Constant[int]

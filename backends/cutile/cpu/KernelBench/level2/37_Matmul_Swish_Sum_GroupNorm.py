@@ -4,10 +4,9 @@
 
 import cuda.tile as ct
 from cutile_cpu_utils.sfc_matmul import _make_sfc_tensor
+from shared_cpu_utils import output_pool
 import torch
 import torch.nn as nn
-
-from shared_cpu_utils import output_pool
 
 ct.set_backend("cpu")
 
