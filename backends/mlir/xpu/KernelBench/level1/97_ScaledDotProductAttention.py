@@ -3,7 +3,6 @@ import torch.nn as nn
 
 
 class Model(nn.Module):
-    mlir_pipeline = "default"
     pipeline_parameters = "kb_params_level1-97.json"
 
     def __init__(self):

@@ -7,7 +7,6 @@ class Model(nn.Module):
     Simple model that performs L2 normalization.
     """
 
-    mlir_pipeline = "default"
     pipeline_parameters = "kb_params_level1-39.json"
 
     def __init__(self):
