@@ -7,7 +7,6 @@ class Model(nn.Module):
     Simple model that performs a single matrix multiplication (C = A * B) with a large K dimension
     """
 
-    mlir_pipeline = "mlp"
     pipeline_parameters = "kb_params_level1-6.json"
 
     def __init__(self):

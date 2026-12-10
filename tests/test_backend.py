@@ -1008,7 +1008,7 @@ ci:
 import torch
 
 class Model(torch.nn.Module):
-    mlir_pipeline = "matmul"
+    mlir_pipeline = "default"
 
     def forward(self, x):
         return x
@@ -1025,7 +1025,7 @@ class Model(torch.nn.Module):
         fake_mlir.gpu_backend.return_value = "xpu-backend"
 
         class FakeModel:
-            mlir_pipeline = "matmul"
+            mlir_pipeline = "default"
 
             def __init__(self):
                 self.compile = mock.Mock()
@@ -1057,26 +1057,31 @@ class Model(torch.nn.Module):
         fake_mlir.get_cpu_compile_fn.assert_not_called()
         fake_mlir.cpu_backend.assert_not_called()
         fake_mlir.get_xpu_compile_fn.assert_called_once_with(
-            pipeline="matmul", pipeline_parameters=None, dtype="bfloat16"
+            pipeline="default", pipeline_parameters=None, dtype="bfloat16"
         )
         fake_mlir.gpu_backend.assert_called_once_with(
             "xpu-compile-fn", device=torch.device("xpu")
         )
         fake_model.compile.assert_called_once_with(dynamic=False, backend="xpu-backend")
 
-    def test_xpu_pipeline_lookup_uses_xegpu_descriptors(self):
-        """Test XPU compile helper resolves the packaged xegpu matmul pipeline."""
+    def test_xpu_pipeline_lookup_falls_back_for_default(self):
+        """Test XPU pipeline lookup falls back when no descriptor is found."""
         pytest.importorskip("lighthouse")
         from ai_bench.mlir import pipeline as ai_mlir_pipeline
 
-        pipeline_file = ai_mlir_pipeline._select_pipeline_file(
-            pipeline="matmul",
-            dtype="bfloat16",
-            base_path=Path("tmp/nonexistent-mlir-schedules"),
-            device_type="xpu",
-        )
+        with mock.patch.object(
+            ai_mlir_pipeline, "find_pipeline_file", return_value=(None, None)
+        ) as find_pipeline_file:
+            pipeline_file = ai_mlir_pipeline._select_pipeline_file(
+                pipeline="default",
+                dtype="bfloat16",
+                base_path=Path("tmp/nonexistent-mlir-schedules"),
+                device_type="xpu",
+            )
 
-        assert pipeline_file.endswith("xegpu/matmul/bf16.yaml")
+        find_pipeline_file.assert_called_once()
+        assert find_pipeline_file.call_args.kwargs["pipeline"] == "default"
+        assert pipeline_file == ai_mlir_pipeline._DEFAULT_PIPELINE
 
     def test_run_kernels_with_inits(self, temp_dirs):
         """Test running kernel that requires initialization parameters."""

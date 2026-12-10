@@ -7,7 +7,6 @@ class Model(nn.Module):
     Simple model that performs a LogSoftmax activation.
     """
 
-    mlir_pipeline = "reduction"
     pipeline_parameters = "kb_params_level1-24.json"
 
     def __init__(self, dim: int = 1):
