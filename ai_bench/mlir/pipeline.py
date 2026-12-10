@@ -177,13 +177,15 @@ def _compile_xpu_pipeline(
     # The XeGPU pipeline accepts parameters of a single layer.
     # Multi-layer kernels fall back to the pipeline's inferred parameters.
     # TODO: Pass parameters to multi-layer kernels when supported by Lighthouse.
-    layer_params = parameters[0]
-    if len(parameters) > 1:
-        _get_logger().warning(
-            "  MLIR XPU - multi-layer parameters are not supported, "
-            "using inferred parameters instead"
-        )
-        layer_params = None
+    layer_params = None
+    if parameters is not None and len(parameters) > 0:
+        layer_params = parameters[0]
+        if len(parameters) > 1:
+            _get_logger().warning(
+                "  MLIR XPU - multi-layer parameters are not supported, "
+                "using inferred parameters instead"
+            )
+            layer_params = None
 
     with module.context, ir.Location.unknown():
         # Full pipeline with a common tail.
@@ -233,16 +235,17 @@ def xpu_pipeline(
 ) -> ir.Module:
     """Lower MLIR for an XPU target."""
     logger = _get_logger()
-    if not pipeline or not pipeline_parameters:
-        logger.debug("XPU lowering requires both pipeline and pipeline_parameters.")
-        raise ValueError("XPU lowering requires pipeline and pipeline_parameters.")
 
-    # Prepend parameters file with local parameter database directory.
-    pipeline_parameters = str(
-        Path(_xpu_matmul_params_dir()).joinpath(pipeline_parameters)
-    )
-    logger.info(f"  MLIR XPU - loading schedule parameters from: {pipeline_parameters}")
-    schedule_parameters = ScheduleParameters.from_json(pipeline_parameters)
+    schedule_parameters = None
+    if pipeline_parameters is not None:
+        # Prepend parameters file with local parameter database directory.
+        pipeline_parameters = str(
+            Path(_xpu_matmul_params_dir()).joinpath(pipeline_parameters)
+        )
+        logger.info(
+            f"  MLIR XPU - loading schedule parameters from: {pipeline_parameters}"
+        )
+        schedule_parameters = ScheduleParameters.from_json(pipeline_parameters)
     # Clone module to avoid mutating the original in case of failure.
     payload = _clone_module(module)
     return _compile_xpu_pipeline(
