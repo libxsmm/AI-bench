@@ -78,6 +78,7 @@ triton-cpu = [
 cutile-cpu = [
   "cuda-tile; python_version >= '3.12' and python_version < '3.16' and sys_platform == 'linux' and platform_machine == 'x86_64'",
   "cutile-cpu-utils", # Local kernel helper package (see: backends/utils).
+  "shared-cpu-utils", # Shared allocator used by CPU kernel helpers.
 ]
 helion-mlir = [
   "helion-mlir-backend",
@@ -110,7 +111,7 @@ filterwarnings = [
 
 [tool.uv]
 index-strategy = "unsafe-best-match"
-find-links = ["https://github.com/libxsmm/cutile-python/releases/expanded_assets/cpuv1"]
+find-links = ["https://github.com/libxsmm/cutile-python/releases/expanded_assets/cpuv2"]
 conflicts = [
   # Restrict to one device to avoid incompatible dependencies.
   [
@@ -141,6 +142,7 @@ helion-mlir-backend = { git = "https://github.com/libxsmm/helion-mlir-backend", 
 triton-cpu-utils = { path = "backends/utils/triton_cpu_utils", editable = true }
 helion-mlir-cpu-utils = { path = "backends/utils/helion_mlir_cpu_utils", editable = true }
 cutile-cpu-utils = { path = "backends/utils/cutile_cpu_utils", editable = true }
+shared-cpu-utils = { path = "backends/utils/shared_cpu_utils", editable = true }
 
 [[tool.uv.index]]
 name = "pytorch"

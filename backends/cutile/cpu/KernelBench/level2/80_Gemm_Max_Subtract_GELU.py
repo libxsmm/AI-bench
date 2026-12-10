@@ -8,14 +8,10 @@ from cutile_cpu_utils import gelu
 from cutile_cpu_utils import pack_weights_for_sfc_matmul
 from cutile_cpu_utils import reduce_first_dim
 from cutile_cpu_utils import sfc_matmul
-import torch
+from shared_cpu_utils import output_pool
 import torch.nn as nn
 
 ct.set_backend("cpu")
-
-
-def _next_power_of_2(n):
-    return 1 << (n - 1).bit_length()
 
 
 def _max_init_val(dtype, BLOCK_SIZE_N, **kwargs):
@@ -72,8 +68,6 @@ class Model(nn.Module):
                 bias=self._bias,
                 trunc_output=False,
                 b_is_prepacked=True,
-                c_is_owned=True,
-                blocking_factor_k=_next_power_of_2(max(1, x.shape[1] // 4096)),
             )
             res_max = reduce_first_dim(
                 res_mm,
@@ -85,7 +79,7 @@ class Model(nn.Module):
             _, n = res_max.shape
             block_size_n = 256
             assert n % block_size_n == 0
-            output = torch.empty((1, n), dtype=x.dtype)
+            output = output_pool.empty((1, n), dtype=x.dtype, device=x.device)
             with ct.backend_options({"assume_in_bounds": True}):
                 ct.launch(
                     None,
@@ -104,5 +98,4 @@ class Model(nn.Module):
             reduction_post_op=_max_last_dim,
             keep_dim=True,
             b_is_prepacked=True,
-            blocking_factor_k=_next_power_of_2(max(1, x.shape[1] // 4096)),
         )

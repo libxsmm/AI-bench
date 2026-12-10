@@ -7,15 +7,12 @@ import cuda.tile as ct
 from cutile_cpu_utils import gelu
 from cutile_cpu_utils import pack_weights_for_sfc_matmul
 from cutile_cpu_utils import sfc_matmul
+from shared_cpu_utils import output_pool
 import torch
 import torch.nn as nn
 
 ct.set_backend("cpu")
 ConstInt = ct.Constant[int]
-
-
-def _next_power_of_2(n):
-    return 1 << (n - 1).bit_length()
 
 
 def _epilogue(value, block_n, post_op_arg_ptr, **kwargs):
@@ -91,11 +88,9 @@ class Model(nn.Module):
             keep_dim=True,
             trunc_output=False,
             b_is_prepacked=True,
-            c_is_owned=True,
-            blocking_factor_k=_next_power_of_2(max(1, x.shape[1] // 4096)),
         )
 
-        output = torch.empty_like(x)
+        output = output_pool.empty(x.shape, dtype=x.dtype, device=x.device)
         assert x.shape[1] % 256 == 0, "K must be divisible by BLOCK_SIZE_K"
         with ct.backend_options({"assume_in_bounds": True}):
             ct.launch(

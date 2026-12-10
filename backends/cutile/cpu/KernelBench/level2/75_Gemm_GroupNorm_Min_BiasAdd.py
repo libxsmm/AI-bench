@@ -8,14 +8,11 @@ from cutile_cpu_utils import groupnorm
 from cutile_cpu_utils import pack_weights_for_sfc_matmul
 from cutile_cpu_utils import reduce_last_dim
 from cutile_cpu_utils import sfc_matmul
+from shared_cpu_utils import output_pool
 import torch
 import torch.nn as nn
 
 ct.set_backend("cpu")
-
-
-def _next_power_of_2(n):
-    return 1 << (n - 1).bit_length()
 
 
 def _min_init_val(dtype, **kwargs):
@@ -81,8 +78,6 @@ class Model(nn.Module):
             bias=self._bias,
             trunc_output=False,
             b_is_prepacked=True,
-            c_is_owned=True,
-            blocking_factor_k=_next_power_of_2(max(1, x.shape[1] // 4096)),
         )
         res_gn = groupnorm(
             res_mm,
@@ -99,7 +94,7 @@ class Model(nn.Module):
             keep_dim=True,
         )
         output_shape = torch.broadcast_shapes(res_red.shape, self._bias_extra.shape)
-        output = torch.empty(output_shape, dtype=x.dtype, device=x.device)
+        output = output_pool.empty(output_shape, dtype=x.dtype, device=x.device)
         n_bias_elements = int(torch.tensor(self._bias_extra.shape[:-2]).prod().item())
         block_size_r = 256
         assert res_red.shape[0] % block_size_r == 0
