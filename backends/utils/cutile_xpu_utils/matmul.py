@@ -1,10 +1,10 @@
-from functools import cache
 from functools import lru_cache
 from importlib import import_module
 import os
 from typing import NamedTuple
 
 import cuda.tile as ct
+from cuda.tile._backends import _custom
 import torch
 
 from .common import ConstInt
@@ -18,7 +18,6 @@ from .elementwise import round_to_dtype
 
 TILE_K = 32
 GROUP_M = 4
-UNROLL_K = 8
 SPLIT_TK = 128
 MIN_SPLITS = 8
 
@@ -31,16 +30,23 @@ class TileConfig(NamedTuple):
     tk: int
     threads: int
     group_m: int = GROUP_M
-    unroll_k: int = 1
-    grid_2d: bool = False
-    subgroup_tile: tuple[int, int] | None = None
+
+
+class Prefetch(NamedTuple):
+    """K lookahead and optional physical tiles and cache hints for GEMM loads."""
+
+    ahead: tuple[int, int]
+    load_tile_a: tuple[int, int] | None = None
+    tiles: tuple[tuple[int, int], tuple[int, int]] | None = None
+    cached_loads: tuple[int, ...] = ()
 
 
 STREAMING = TileConfig(256, 256, TILE_K, 512)
 SHORT_K = TileConfig(32, 256, TILE_K, 64)
-PREFETCHED = TileConfig(
-    256, 256, TILE_K, 512, group_m=1, grid_2d=True, subgroup_tile=(32, 64)
-)
+SHORT_K_SINGLE = TileConfig(8, 256, TILE_K, 64, group_m=1)
+SHORT_K_DOUBLE = TileConfig(16, 512, TILE_K, 64, group_m=1)
+# Resident work-groups (two per Xe core on B70) sweep about 8x8 output tiles.
+PREFETCHED = TileConfig(256, 256, TILE_K, 512, group_m=8)
 
 
 def _mma_step(A, B, acc, bm, bn, k, tm, tn, tk, transpose_rhs, transpose_lhs=False):
@@ -62,9 +68,7 @@ def _mma_step(A, B, acc, bm, bn, k, tm, tn, tk, transpose_rhs, transpose_lhs=Fal
 
 
 @lru_cache
-def _make_matmul_kernel(
-    post_op, post_op_args, unroll_k, grid_2d=False, transpose_lhs=False
-):
+def _make_matmul_kernel(post_op, post_op_args, transpose_lhs):
     @ct.kernel
     def kernel(
         A: StaticArray,
@@ -78,34 +82,23 @@ def _make_matmul_kernel(
         group_m: ConstInt,
         transpose_rhs: ct.Constant[bool],
     ):
-        if grid_2d:
-            bm, bn = ct.bid(0), ct.bid(1)
-        else:
-            M = C.shape[0]
-            N = C.shape[1]
-            bid = ct.bid(0)
-            in_group = group_m * ct.cdiv(N, tn)
-            first_m = (bid // in_group) * group_m
-            size_m = min(ct.cdiv(M, tm) - first_m, group_m)
-            bm = first_m + bid % size_m
-            bn = (bid % in_group) // size_m
+        M = C.shape[0]
+        N = C.shape[1]
+        bid = ct.bid(0)
+        in_group = group_m * ct.cdiv(N, tn)
+        first_m = (bid // in_group) * group_m
+        size_m = min(ct.cdiv(M, tm) - first_m, group_m)
+        bm = first_m + bid % size_m
+        bn = (bid % in_group) // size_m
         acc = ct.full((tm, tn), 0, dtype=ct.float32)
         if transpose_lhs:
             k_tiles = ct.num_tiles(A, axis=0, shape=(tk, tm))
         else:
             k_tiles = ct.num_tiles(A, axis=1, shape=(tm, tk))
-        if unroll_k > 1:
-            for block in range(k_tiles // unroll_k):
-                for step in ct.static_iter(range(unroll_k)):
-                    k = block * unroll_k + step
-                    acc = _mma_step(
-                        A, B, acc, bm, bn, k, tm, tn, tk, transpose_rhs, transpose_lhs
-                    )
-        else:
-            for k in range(k_tiles):
-                acc = _mma_step(
-                    A, B, acc, bm, bn, k, tm, tn, tk, transpose_rhs, transpose_lhs
-                )
+        for k in range(k_tiles):
+            acc = _mma_step(
+                A, B, acc, bm, bn, k, tm, tn, tk, transpose_rhs, transpose_lhs
+            )
         if has_bias:
             bias_tile = ct.load(bias, (bn,), (tn,), padding_mode=ct.PaddingMode.ZERO)
             acc = acc + ct.astype(bias_tile, ct.float32)
@@ -151,24 +144,124 @@ def _matmul_reduce_partials(
     ct.store(output, (row, col), acc.astype(output.dtype))
 
 
+class _SplitKPair:
+    """Two compiled kernels specialized to one contiguous BF16 layout."""
+
+    def __init__(self):
+        self.kernels = None
+
+    def launch(self, stream, grid, lhs, rhs, partials, output, tiles, options):
+        if self.kernels is None:
+            with ct.backend_options(options):
+                main = _custom.compile_for_launch(
+                    _matmul_partials, (lhs, rhs, partials, *tiles)
+                ).loaded
+            with ct.backend_options({"block_threads": 16, "prefetch": "off"}):
+                reduce = _custom.compile_for_launch(
+                    _matmul_reduce_partials, (partials, output, 16, 32, tiles[-1])
+                ).loaded
+            self.kernels = main, reduce
+        main, reduce = self.kernels
+        rows, cols = output.shape
+        _custom.get_backend().launch_pair(
+            stream,
+            (main, grid, (lhs, rhs, partials)),
+            (reduce, (rows // 16, cols // 32, 1), (partials, output)),
+        )
+
+
+@lru_cache(maxsize=32)
+def _split_k_pair(backend, device, M, N, K, tiles):
+    return _SplitKPair()
+
+
 def _transposed(t: torch.Tensor) -> bool:
     return t.stride(0) == 1 and t.stride(1) > 1
 
 
-@cache
+def _contiguous(shape, strides) -> bool:
+    """torch.Tensor.is_contiguous for a tensor with these sizes and strides."""
+    if 0 in shape:
+        return True
+    expected = 1
+    for size, stride in zip(reversed(shape), reversed(strides)):
+        if size != 1:
+            if stride != expected:
+                return False
+            expected *= size
+    return True
+
+
+def _on_bmg() -> bool:
+    chip = os.getenv("CUTILE_XPU_ARCH")
+    return (chip or import_module("cuda.tile._backends.xpu")._detected_chip()) == "bmg"
+
+
+def _prefetch_off() -> bool:
+    return os.getenv("CUTILE_XPU_PREFETCH") == "off"
+
+
+def _prefetch_options(config, policy):
+    layout = {"subgroup_tile": (32, 64)}
+    if policy.load_tile_a is not None:
+        layout["load_tiles"] = {0: policy.load_tile_a}
+    if policy.tiles is not None:
+        layout["prefetch_tiles"] = dict(enumerate(policy.tiles))
+    if policy.cached_loads:
+        layout["cached_loads"] = policy.cached_loads
+    return {
+        "block_threads": config.threads,
+        "prefetch": dict(enumerate(policy.ahead)),
+        "xegpu_layout": layout,
+    }
+
+
+@lru_cache(maxsize=32)
+def _static_prefetch_options(config, policy):
+    return ct.FrozenBackendOptions(_prefetch_options(config, policy))
+
+
+class _PrefetchChoice:
+    def __init__(self):
+        self.policy = None
+
+    def select(self, stream, grid, kernel, args, config, candidates):
+        if self.policy is None:
+            from cuda.tile.tune import exhaustive_search
+
+            self.policy = exhaustive_search(
+                candidates,
+                stream,
+                lambda _: grid,
+                kernel,
+                lambda _: args,
+                quiet=True,
+                context_fn=lambda policy: ct.backend_options(
+                    _prefetch_options(config, policy)
+                ),
+            ).best.config
+        return self.policy
+
+
+@lru_cache(maxsize=128)
+def _prefetch_choice(backend, kernel, device, layout, config, candidates):
+    return _PrefetchChoice()
+
+
+@lru_cache(maxsize=256)
 def _select_config(
     M: int,
     N: int,
     K: int,
     dtype: torch.dtype,
-    device: torch.device,
+    xe_cores: int,
+    l2_bytes: int,
     *,
     transpose_rhs: bool,
     transposed_lhs: bool,
     plain: bool,
 ) -> TileConfig:
     """Pick GEMM tiles; a tile is split over threads/16 subgroups. Tuned on B70."""
-    xe_cores, l2_bytes = device_limits(device)
     elem = dtype.itemsize
     wide_tk = 128 // elem
     operand_bytes = (M * K + K * N) * elem
@@ -206,16 +299,6 @@ def _select_config(
     if narrow and not transpose_rhs and K >= wide_tk:
         if operand_bytes >= l2_bytes:
             if ct.cdiv(M, 128) * ct.cdiv(N, 512) >= xe_cores:
-                # Lost 15-30% at K=8448 and K=16384 on B70.
-                if (
-                    dtype == torch.bfloat16
-                    and not transposed_lhs
-                    and K == 128 * wide_tk
-                    and M % (128 * GROUP_M) == N % 512 == 0
-                    and N >= 8 * 512
-                    and 3 * xe_cores <= (M // 128) * (N // 512) <= 5 * xe_cores
-                ):
-                    return TileConfig(128, 512, 2 * wide_tk, 512, group_m=1)
                 return TileConfig(128, 512, wide_tk, 512)
         elif ct.cdiv(M, 128) * ct.cdiv(N, 256) >= 2 * xe_cores:
             if N % 256:
@@ -232,12 +315,120 @@ def _select_config(
     return TileConfig(128, 256, TILE_K, 256)
 
 
-def _launch(stream, kernel, A, B, C, bias, cfg: TileConfig, transpose_rhs: bool):
-    tiles_m, tiles_n = ct.cdiv(C.shape[0], cfg.tm), ct.cdiv(C.shape[1], cfg.tn)
-    grid = (tiles_m, tiles_n, 1) if cfg.grid_2d else (tiles_m * tiles_n, 1, 1)
-    has_bias = bias is not None
-    args = (A, B, C, bias if has_bias else C, has_bias, cfg.tm, cfg.tn, cfg.tk)
-    ct.launch(stream, grid, kernel, (*args, cfg.group_m, transpose_rhs))
+class _Plan(NamedTuple):
+    config: TileConfig
+    transpose_lhs: bool
+    k_cols: int
+    n_cols: int
+    kernel: object
+    grid: tuple[int, int, int]
+    # None when the prefetch policy is tuned among candidates at launch.
+    options: ct.FrozenBackendOptions | None
+
+
+@lru_cache(maxsize=256)
+def _plan(
+    M: int,
+    N: int,
+    K: int,
+    dtype: torch.dtype,
+    rhs_dtype: torch.dtype,
+    xe_cores: int,
+    l2_bytes: int,
+    lhs_strides: tuple[int, int],
+    post_op,
+    post_op_args: tuple,
+    has_bias: bool,
+    transpose_rhs: bool,
+    autotune_prefetch: bool,
+    prefetch: Prefetch | tuple[Prefetch, ...] | None,
+    prefetch_env: str | None,
+    chip_env: str | None,
+) -> _Plan:
+    """Launch decisions that depend only on shapes, layouts and settings."""
+    plain = not has_bias and post_op is None
+    elem = dtype.itemsize
+    prefetch_off = prefetch_env == "off"
+    on_bmg = (
+        chip_env or import_module("cuda.tile._backends.xpu")._detected_chip()
+    ) == "bmg"
+    cfg = None
+    # Fused epilogues opt in with a validated prefetch policy.
+    if (plain or prefetch) and dtype == rhs_dtype == torch.bfloat16:
+        tm, tn, tk = PREFETCHED[:3]
+        # Plain native-RHS GEMMs also need a streaming LHS.
+        streaming_rows = min(M, N) if transpose_rhs and plain else N
+        if (
+            M % tm == N % tn == K % tk == 0
+            and K >= 32 * tk
+            and (M // tm) * (N // tn) >= 2 * xe_cores
+            and streaming_rows * K * rhs_dtype.itemsize > l2_bytes
+            and not prefetch_off
+            and on_bmg
+        ):
+            cfg = PREFETCHED
+    # The layout supports one physical transpose; other layouts are packed at launch.
+    transpose_lhs = (
+        cfg is PREFETCHED
+        and not transpose_rhs
+        and not _contiguous((M, K), lhs_strides)
+        and _contiguous((K, M), lhs_strides[::-1])
+    )
+    if cfg is None:
+        cfg = _select_config(
+            M,
+            N,
+            K,
+            dtype,
+            xe_cores,
+            l2_bytes,
+            transpose_rhs=transpose_rhs,
+            transposed_lhs=lhs_strides[0] == 1 and lhs_strides[1] > 1,
+            plain=plain,
+        )
+    short_k = cfg is SHORT_K
+    if short_k and dtype == rhs_dtype == torch.bfloat16 and on_bmg:
+        if K == TILE_K:
+            cfg = SHORT_K_SINGLE
+        elif N % SHORT_K_DOUBLE.tn == 0:
+            cfg = SHORT_K_DOUBLE
+    k_cols = block_io_cols(K, elem)
+    n_cols = block_io_cols(N, elem)
+    kernel = _make_matmul_kernel(post_op, post_op_args, transpose_lhs)
+    grid = (ct.cdiv(M, cfg.tm) * ct.cdiv(n_cols, cfg.tn), 1, 1)
+    options = {"block_threads": cfg.threads}
+    if cfg is PREFETCHED:
+        default_a = 1 if transpose_lhs or transpose_rhs else 2
+        prefetch = prefetch or Prefetch((default_a, 1))
+        if not isinstance(prefetch, Prefetch):
+            return _Plan(cfg, transpose_lhs, k_cols, n_cols, kernel, grid, None)
+        return _Plan(
+            cfg,
+            transpose_lhs,
+            k_cols,
+            n_cols,
+            kernel,
+            grid,
+            _static_prefetch_options(cfg, prefetch),
+        )
+    if cfg is SHORT_K_DOUBLE and not prefetch_off:
+        options["prefetch"] = {0: 1, 1: 1}
+    elif cfg is SHORT_K_SINGLE and not prefetch_off:
+        options["prefetch"] = {}
+    elif autotune_prefetch or (cfg is SHORT_K and K > cfg.tk):
+        enable_prefetch_autotuning(options)
+    if short_k:
+        # Only selected for full tiles.
+        options["assume_in_bounds"] = True
+    return _Plan(
+        cfg,
+        transpose_lhs,
+        k_cols,
+        n_cols,
+        kernel,
+        grid,
+        ct.FrozenBackendOptions(options),
+    )
 
 
 def _matmul(
@@ -248,92 +439,56 @@ def _matmul(
     post_op_args: tuple,
     *,
     transpose_rhs: bool,
-    prefer_unrolled_k: bool = False,
     autotune_prefetch: bool = False,
-    tile_config: TileConfig | None = None,
-    prefetch_lookahead: tuple[int, int] | None = None,
-    load_tile_a: tuple[int, int] | None = None,
-    prefetch_tiles: tuple[tuple[int, int], tuple[int, int]] | None = None,
+    prefetch: Prefetch | tuple[Prefetch, ...] | None = None,
 ) -> torch.Tensor:
     M, K = A.shape
     N = B.shape[0 if transpose_rhs else 1]
-    cfg = tile_config or _select_config(
+    device = A.device
+    has_bias = bias is not None
+    environ = os.environ
+    plan = _plan(
         M,
         N,
         K,
         A.dtype,
-        A.device,
-        transpose_rhs=transpose_rhs,
-        transposed_lhs=_transposed(A),
-        plain=bias is None and post_op is None,
+        B.dtype,
+        *device_limits(device),
+        A.stride(),
+        post_op,
+        post_op_args,
+        has_bias,
+        transpose_rhs,
+        autotune_prefetch,
+        prefetch,
+        environ.get("CUTILE_XPU_PREFETCH"),
+        environ.get("CUTILE_XPU_ARCH"),
     )
-    transpose_lhs = False
-    if (
-        tile_config is None
-        and ((bias is None and post_op is None) or prefetch_lookahead is not None)
-        and A.dtype == B.dtype == torch.bfloat16
-        and os.getenv("CUTILE_XPU_PREFETCH") == "auto"
-        and B.is_contiguous()
-    ):
-        tm, tn, tk = PREFETCHED[:3]
-        xe_cores, l2_bytes = device_limits(A.device)
-        streaming_rows = (
-            min(M, N) if transpose_rhs and prefetch_lookahead is None else N
-        )
-        if (
-            M % tm == N % tn == K % tk == 0
-            and K >= 32 * tk
-            and B.shape[1 if transpose_rhs else 0] == K
-            and (M // tm) * (N // tn) >= 2 * xe_cores
-            and streaming_rows * K * B.element_size() > l2_bytes
-            and (A.is_contiguous() or (not transpose_rhs and A.T.is_contiguous()))
-        ):
-            chip = os.getenv("CUTILE_XPU_ARCH")
-            if not chip:
-                chip = import_module("cuda.tile._backends.xpu")._detected_chip()
-            if chip == "bmg":
-                cfg = PREFETCHED
-                transpose_lhs = not A.is_contiguous()
-    # Unrolling lost at 128 K tiles, beyond 256 and on heavier epilogues (B70).
-    if (
-        prefer_unrolled_k
-        and A.element_size() == 2
-        and cfg == STREAMING
-        and K == 256 * TILE_K
-        and M % cfg.tm == N % cfg.tn == 0
-    ):
-        cfg = cfg._replace(unroll_k=UNROLL_K)
-    elem = A.element_size()
-    k_cols = block_io_cols(K, elem)
-    n_cols = block_io_cols(N, elem)
+    cfg, transpose_lhs, k_cols, n_cols, kernel, grid, options = plan
     A = block_io_operand(A.T, M) if transpose_lhs else block_io_operand(A, k_cols)
     B = block_io_operand(B, k_cols if transpose_rhs else n_cols)
-    C = torch.empty((M, n_cols), dtype=A.dtype, device=A.device)
-    kernel = _make_matmul_kernel(
-        post_op, post_op_args, cfg.unroll_k, cfg.grid_2d, transpose_lhs
+    C = torch.empty((M, n_cols), dtype=A.dtype, device=device)
+    args = (
+        A,
+        B,
+        C,
+        bias if has_bias else C,
+        has_bias,
+        *cfg[:3],
+        cfg.group_m,
+        transpose_rhs,
     )
-    options = {"block_threads": cfg.threads}
-    if cfg.subgroup_tile is not None:
-        options["xegpu_layout"] = {
-            "subgroup_tile": cfg.subgroup_tile,
-            "load_tiles": {} if load_tile_a is None else {0: load_tile_a},
-            "prefetch_tiles": {}
-            if prefetch_tiles is None
-            else dict(enumerate(prefetch_tiles)),
-        }
-    if cfg is PREFETCHED:
-        ahead_a, ahead_b = prefetch_lookahead or (
-            1 if transpose_lhs or transpose_rhs else 2,
-            1,
+    stream = torch.xpu.current_stream(device.index)
+    if options is None:
+        layout = (M, N, K, bias.dtype if has_bias else None, transpose_rhs)
+        choice = _prefetch_choice(
+            _custom._active_backend(), kernel, device, layout, cfg, prefetch
         )
-        options["prefetch"] = {0: ahead_a, 1: ahead_b}
-    if cfg == SHORT_K or cfg.unroll_k > 1:
-        # Both schedules are only selected for full tiles.
-        options["assume_in_bounds"] = True
-    if autotune_prefetch or (cfg == SHORT_K and K > cfg.tk):
-        enable_prefetch_autotuning(options)
+        options = _static_prefetch_options(
+            cfg, choice.select(stream, grid, kernel, args, cfg, prefetch)
+        )
     with ct.backend_options(options):
-        _launch(torch.xpu.current_stream(), kernel, A, B, C, bias, cfg, transpose_rhs)
+        ct.launch(stream, grid, kernel, args)
     return C if n_cols == N else C[:, :N]
 
 
@@ -341,17 +496,17 @@ def _matmul_split_k(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor | None:
     """Split K over work-groups of a long GEMM that underfills the device."""
     M, K = A.shape
     N = B.shape[1]
+    device = A.device
     tm, tn, tk = 64, 128, SPLIT_TK
     splits = min(32, K // (16 * tk))
-    if splits < MIN_SPLITS:
-        return None
-    xe_cores, l2_bytes = device_limits(A.device)
+    xe_cores, l2_bytes = device_limits(device)
     cfg = _select_config(
         M,
         N,
         K,
         A.dtype,
-        A.device,
+        xe_cores,
+        l2_bytes,
         transpose_rhs=False,
         transposed_lhs=_transposed(A),
         plain=True,
@@ -364,12 +519,40 @@ def _matmul_split_k(A: torch.Tensor, B: torch.Tensor) -> torch.Tensor | None:
     partials_shape = (splits * grid_m * tm, grid_n * tn)
     if partials_shape[0] * partials_shape[1] * 4 > l2_bytes:
         return None
+    options: dict = {"block_threads": 128}
+    tuned = (
+        A.dtype == B.dtype == torch.bfloat16
+        and M % tm == N % tn == K % (splits * tk) == 0
+        and grid_m * grid_n * splits >= 2 * xe_cores
+        and min(M, N) * K * elem > l2_bytes
+        and not _prefetch_off()
+        and _on_bmg()
+    )
+    if tuned:
+        tk = TILE_K
+        if grid_m % 2 == 0 and grid_m * grid_n * splits >= 8 * xe_cores:
+            tm *= 2
+            grid_m //= 2
+        options = {
+            "block_threads": 4 * tm,
+            "prefetch": {0: 1, 1: 1},
+            "xegpu_layout": {
+                "subgroup_tile": (16, 32),
+                "load_tiles": {0: (16, 32), 1: (32, 32)},
+            },
+        }
     A = block_io_operand(A, block_io_cols(K, elem))
     B = block_io_operand(B, output_cols)
-    partials = torch.empty(partials_shape, dtype=torch.float32, device=A.device)
-    output = torch.empty((M, output_cols), dtype=A.dtype, device=A.device)
-    stream = torch.xpu.current_stream()
-    with ct.backend_options({"block_threads": 128}):
+    partials = torch.empty(partials_shape, dtype=torch.float32, device=device)
+    output = torch.empty((M, output_cols), dtype=A.dtype, device=device)
+    stream = torch.xpu.current_stream(device.index)
+    if tuned:
+        tiles = (tm, tn, tk, splits)
+        _split_k_pair(_custom.get_backend(), device, M, N, K, tiles).launch(
+            stream, (grid_m, grid_n, splits), A, B, partials, output, tiles, options
+        )
+        return output
+    with ct.backend_options(options):
         ct.launch(
             stream,
             (grid_m, grid_n, splits),
@@ -392,12 +575,12 @@ def matmul(
     *,
     transpose_rhs: bool = False,
     autotune_prefetch: bool = False,
-    tile_config: TileConfig | None = None,
 ) -> torch.Tensor:
     """Multiply rank-2 tensors; transpose_rhs interprets B as (N, K)."""
+    if A.shape[1] != B.shape[1 if transpose_rhs else 0]:
+        raise ValueError(f"matmul: incompatible shapes {A.shape} and {B.shape}")
     if (
-        tile_config is None
-        and not transpose_rhs
+        not transpose_rhs
         and A.shape[1] >= MIN_SPLITS * 16 * SPLIT_TK
         and (C := _matmul_split_k(A, B)) is not None
     ):
@@ -410,7 +593,6 @@ def matmul(
         (),
         transpose_rhs=transpose_rhs,
         autotune_prefetch=autotune_prefetch,
-        tile_config=tile_config,
     )
 
 
@@ -420,13 +602,16 @@ def linear(
     *,
     post_op=None,
     post_op_args: tuple = (),
-    prefer_unrolled_k: bool = False,
     autotune_prefetch: bool = False,
-    prefetch_lookahead: tuple[int, int] | None = None,
-    load_tile_a: tuple[int, int] | None = None,
-    prefetch_tiles: tuple[tuple[int, int], tuple[int, int]] | None = None,
+    prefetch: Prefetch | tuple[Prefetch, ...] | None = None,
 ) -> torch.Tensor:
-    """Fuse post_op(rounded_fp32_tile, output_dtype, static_args) before storing."""
+    """Fuse post_op(rounded_fp32_tile, output_dtype, static_args) before storing.
+
+    `prefetch` opts an epilogue into the BF16 streaming preset. A tuple of
+    candidates selects a policy once per operand layout by timing the kernel.
+    """
+    if x.shape[-1] != layer.in_features:
+        raise ValueError(f"linear: expected {layer.in_features} input features")
     rows = x.reshape(-1, x.shape[-1])
     result = _matmul(
         rows,
@@ -435,11 +620,8 @@ def linear(
         post_op,
         post_op_args,
         transpose_rhs=True,
-        prefer_unrolled_k=prefer_unrolled_k,
         autotune_prefetch=autotune_prefetch,
-        prefetch_lookahead=prefetch_lookahead,
-        load_tile_a=load_tile_a,
-        prefetch_tiles=prefetch_tiles,
+        prefetch=prefetch,
     )
     return result.reshape(*x.shape[:-1], layer.out_features)
 
@@ -448,7 +630,7 @@ def launch_linears(
     stream, post_op, cfg: TileConfig, calls, *, autotune_prefetch: bool = False
 ) -> None:
     """Launch equally shaped (rows, layer, output) linears in one options scope."""
-    kernel = _make_matmul_kernel(post_op, (), cfg.unroll_k)
+    kernel = _make_matmul_kernel(post_op, (), False)
     rows, _, output = calls[0]
     grid = (ct.cdiv(rows.shape[0], cfg.tm) * ct.cdiv(output.shape[1], cfg.tn), 1, 1)
     tiles = (cfg.tm, cfg.tn, cfg.tk, cfg.group_m, True)

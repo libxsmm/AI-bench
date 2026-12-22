@@ -3,6 +3,8 @@
 import importlib
 import os
 from pathlib import Path
+import runpy
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -17,6 +19,11 @@ pytestmark = pytest.mark.skipif(
     os.environ.get("AI_BENCH_CUTILE_XPU_KERNEL_TESTS") != "1",
     reason="requires cuTile XPU and an XPU device",
 )
+
+if os.environ.get("AI_BENCH_CUTILE_XPU_KERNEL_TESTS") == "1":
+    from cutile_xpu_utils.elementwise import round_to_dtype
+    from cutile_xpu_utils.elementwise import sigmoid
+    from cutile_xpu_utils.elementwise import unary
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNELS = ROOT / "backends/cutile/xpu/KernelBench"
@@ -310,6 +317,86 @@ def test_split_k_matmul_with_padded_operands(dtype, reduction):
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
+def test_split_k_matmul_bf16_aligned(monkeypatch):
+    from cuda.tile._backends.xpu import _detected_chip
+
+    if _detected_chip() != "bmg":
+        pytest.skip("requires a Battlemage XPU")
+    module = importlib.import_module("cutile_xpu_utils.matmul")
+    monkeypatch.setenv("CUTILE_XPU_PREFETCH", "auto")
+    monkeypatch.setattr(module, "device_limits", lambda device: (32, 4 << 20))
+    set_all_seeds(123)
+    lhs = torch.randint(-3, 4, (192, 32768), device=DEVICE).bfloat16()
+    rhs = torch.randint(-3, 4, (32768, 256), device=DEVICE).bfloat16()
+    expected = (lhs.float() @ rhs.float()).bfloat16()
+    negated_rhs = -rhs
+    module._split_k_pair.cache_clear()
+
+    with patch.object(module.ct, "launch", wraps=module.ct.launch) as launch:
+        actual = module.matmul(lhs, rhs)
+        negated = module.matmul(lhs, negated_rhs)
+
+    launch.assert_not_called()
+    cache = module._split_k_pair.cache_info()
+    assert (cache.misses, cache.hits) == (1, 1)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(negated, -expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("rows", "cols", "depth", "dtype", "transposed", "tiles", "in_bounds"),
+    [
+        pytest.param(
+            512, 1024, 32, torch.bfloat16, False, (8, 256), True, id="one-step"
+        ),
+        pytest.param(
+            512, 1024, 64, torch.bfloat16, False, (16, 512), True, id="two-step"
+        ),
+        pytest.param(
+            512, 768, 64, torch.bfloat16, False, (32, 256), True, id="n-alignment"
+        ),
+        pytest.param(513, 1024, 32, torch.bfloat16, False, None, False, id="m-tail"),
+        pytest.param(
+            512, 1024, 32, torch.bfloat16, True, (8, 256), True, id="packed-rhs"
+        ),
+        pytest.param(512, 1024, 32, torch.float16, False, (32, 256), True, id="fp16"),
+    ],
+)
+def test_short_k_matmul_dispatch(
+    monkeypatch, rows, cols, depth, dtype, transposed, tiles, in_bounds
+):
+    from cuda.tile._backends._custom import current_options
+    from cuda.tile._backends.xpu import _detected_chip
+    from cuda.tile._backends.xpu import normalize_options
+
+    if _detected_chip() != "bmg":
+        pytest.skip("requires a Battlemage XPU")
+    module = importlib.import_module("cutile_xpu_utils.matmul")
+    monkeypatch.setenv("CUTILE_XPU_PREFETCH", "auto")
+    monkeypatch.setattr(module, "device_limits", lambda device: (32, 192 << 10))
+    set_all_seeds(123)
+    lhs = torch.randint(-3, 4, (rows, depth), device=DEVICE).to(dtype)
+    rhs = torch.randint(
+        -3, 4, (cols, depth) if transposed else (depth, cols), device=DEVICE
+    ).to(dtype)
+    if transposed:
+        rhs = rhs.T
+    expected = (lhs.float() @ rhs.float()).to(dtype)
+    launch = module.ct.launch
+
+    def check_launch(stream, grid, kernel, args):
+        assert normalize_options(current_options()).assume_in_bounds is in_bounds
+        if tiles is not None:
+            assert args[5:7] == tiles
+        return launch(stream, grid, kernel, args)
+
+    with patch.object(module.ct, "launch", side_effect=check_launch) as launches:
+        actual = module.matmul(lhs, rhs)
+
+    launches.assert_called_once()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def test_native_rhs_matmul_fp32():
     from cutile_xpu_utils import matmul
 
@@ -364,9 +451,10 @@ def test_matmul_prefetch_opt_in_honors_override(
         pytest.param({"shape": (1536, 8192, 512)}, id="short-k"),
         pytest.param({"shape": (512, 2304, 2048)}, id="underfilled"),
         pytest.param({"dtype": torch.float16}, id="fp16"),
-        pytest.param({"strided": True}, id="strided"),
+        pytest.param({"strided": True, "preset": True}, id="packed-strided"),
         pytest.param({"chip": "pvc"}, id="other-chip"),
         pytest.param({"prefetch": "off"}, id="off"),
+        pytest.param({"prefetch": None, "preset": True}, id="default"),
     ],
 )
 def test_streaming_matmul_preset(monkeypatch, overrides, transposed):
@@ -375,9 +463,12 @@ def test_streaming_matmul_preset(monkeypatch, overrides, transposed):
 
     module = importlib.import_module("cutile_xpu_utils.matmul")
     monkeypatch.setenv("CUTILE_XPU_ARCH", overrides.get("chip", "bmg"))
-    monkeypatch.setenv("CUTILE_XPU_PREFETCH", overrides.get("prefetch", "auto"))
+    prefetch = overrides.get("prefetch", "auto")
+    if prefetch is None:
+        monkeypatch.delenv("CUTILE_XPU_PREFETCH", raising=False)
+    else:
+        monkeypatch.setenv("CUTILE_XPU_PREFETCH", prefetch)
     monkeypatch.setattr(module, "device_limits", lambda device: (16, 6 << 20))
-    monkeypatch.setattr(module, "_select_config", module._select_config.__wrapped__)
     rows, cols, depth = overrides.get("shape", (1792, 2304, 2048))
     dtype = overrides.get("dtype", torch.bfloat16)
     physical_lhs = torch.empty(
@@ -390,21 +481,35 @@ def test_streaming_matmul_preset(monkeypatch, overrides, transposed):
     rhs = torch.empty(
         (cols, depth) if transpose_rhs else (depth, cols), device=DEVICE, dtype=dtype
     )
-    if overrides.get("strided"):
+    strided = overrides.get("strided")
+    if strided:
         lhs = lhs[:, :1].expand_as(lhs)
 
     def check_launch(stream, grid, kernel, args):
         options = normalize_options(current_options())
-        if overrides:
+        if not overrides.get("preset", not overrides):
             assert options.xegpu_layout is None
         else:
+            native = transposed == "rhs" or (transposed == "lhs" and not strided)
             assert options.xegpu_layout.subgroup_tile == (32, 64)
             assert options.xegpu_layout.load_tiles == ()
             assert options.xegpu_layout.prefetch_tiles == ()
-            assert options.prefetch == ((0, 1 if transposed else 2), (1, 1))
-            assert grid == (7, 9, 1)
-            assert args[0].shape == physical_lhs.shape
-            assert args[0].data_ptr() == physical_lhs.data_ptr()
+            assert options.xegpu_layout.cached_loads == ()
+            assert (
+                options.prefetch
+                == normalize_options(
+                    {
+                        "prefetch": {0: 1 if native else 2, 1: 1},
+                    }
+                ).prefetch
+            )
+            assert grid == (63, 1, 1)
+            assert args[8] == 8
+            if strided:
+                assert args[0].is_contiguous()
+            else:
+                assert args[0].shape == physical_lhs.shape
+                assert args[0].data_ptr() == physical_lhs.data_ptr()
             assert args[1].data_ptr() == rhs.data_ptr()
 
     with patch.object(module.ct, "launch", side_effect=check_launch) as launch:
@@ -416,7 +521,7 @@ def test_streaming_matmul_preset(monkeypatch, overrides, transposed):
     "overrides",
     [
         pytest.param({}, id="cached-activation"),
-        pytest.param({"lookahead": None}, id="no-opt-in"),
+        pytest.param({"preset": None}, id="no-opt-in"),
         pytest.param({"shape": (1792, 2048, 2048)}, id="cached-weight"),
         pytest.param({"shape": (1792, 2305, 2048)}, id="tail"),
         pytest.param({"shape": (512, 2304, 2048)}, id="underfilled"),
@@ -434,7 +539,6 @@ def test_fused_linear_prefetch_preset(monkeypatch, overrides):
     monkeypatch.setenv("CUTILE_XPU_ARCH", "bmg")
     monkeypatch.setenv("CUTILE_XPU_PREFETCH", overrides.get("prefetch", "auto"))
     monkeypatch.setattr(module, "device_limits", lambda device: (16, 8 << 20))
-    monkeypatch.setattr(module, "_select_config", module._select_config.__wrapped__)
     rows, cols, depth = overrides.get("shape", (1792, 2304, 2048))
     dtype = overrides.get("dtype", torch.bfloat16)
     lhs = torch.empty((rows, depth), device=DEVICE, dtype=dtype)
@@ -447,9 +551,14 @@ def test_fused_linear_prefetch_preset(monkeypatch, overrides):
         else:
             assert options.xegpu_layout.subgroup_tile == (32, 64)
             assert options.xegpu_layout.load_tiles == ((0, 32, 32),)
-            assert options.xegpu_layout.prefetch_tiles == ((0, 16, 16), (1, 32, 16))
-            assert options.prefetch == ((0, 1), (1, 2))
-            assert grid == (7, 9, 1)
+            assert options.xegpu_layout.prefetch_tiles == ((0, 16, 16), (1, 16, 16))
+            assert options.xegpu_layout.cached_loads == (1,)
+            assert (
+                options.prefetch
+                == normalize_options({"prefetch": {0: 1, 1: 2}}).prefetch
+            )
+            assert grid == (63, 1, 1)
+            assert args[8] == 8
             assert args[0].data_ptr() == lhs.data_ptr()
             assert args[1].data_ptr() == layer.weight.data_ptr()
 
@@ -459,18 +568,94 @@ def test_fused_linear_prefetch_preset(monkeypatch, overrides):
             layer,
             post_op=_scale_tile,
             post_op_args=(2.0,),
-            prefetch_lookahead=overrides.get("lookahead", (1, 2)),
-            load_tile_a=(32, 32),
-            prefetch_tiles=((16, 16), (32, 16)),
+            prefetch=overrides.get(
+                "preset",
+                module.Prefetch(
+                    (1, 2), (32, 32), ((16, 16), (16, 16)), cached_loads=(1,)
+                ),
+            ),
         )
     launch.assert_called_once()
+
+
+def test_fused_linear_tunes_prefetch_per_layout(monkeypatch):
+    from cuda.tile._backends._custom import current_options
+    from cuda.tile._backends.xpu import normalize_options
+
+    module = importlib.import_module("cutile_xpu_utils.matmul")
+    monkeypatch.setenv("CUTILE_XPU_ARCH", "bmg")
+    monkeypatch.setenv("CUTILE_XPU_PREFETCH", "auto")
+    monkeypatch.setattr(module, "device_limits", lambda device: (16, 8 << 20))
+    control = module.Prefetch((1, 1), (32, 32))
+    cached = control._replace(cached_loads=(1,))
+    candidates = (control, cached)
+    launch_options = []
+
+    def check_launch(stream, grid, kernel, args):
+        options = current_options()
+        assert normalize_options(options).xegpu_layout.cached_loads == (1,)
+        launch_options.append(options)
+
+    result = SimpleNamespace(best=SimpleNamespace(config=cached))
+    outputs = []
+    with patch("cuda.tile.tune.exhaustive_search", return_value=result) as tune:
+        with patch.object(module.ct, "launch", side_effect=check_launch) as launch:
+            for depth in (2048, 2048, 2304):
+                lhs = torch.empty((1792, depth), device=DEVICE, dtype=torch.bfloat16)
+                layer = torch.nn.Linear(
+                    depth, 2304, device=DEVICE, dtype=torch.bfloat16
+                )
+                outputs.append(
+                    module.linear(
+                        lhs,
+                        layer,
+                        post_op=_scale_tile,
+                        post_op_args=(2.0,),
+                        prefetch=candidates,
+                    )
+                )
+    assert tune.call_count == 2
+    assert all(call.args[0] == candidates for call in tune.call_args_list)
+    assert launch.call_count == 3
+    assert all(options is launch_options[0] for options in launch_options)
+    assert len({output.data_ptr() for output in outputs}) == 3
+
+
+def test_prefetch_preset_partial_m_group(monkeypatch):
+    module = importlib.import_module("cutile_xpu_utils.matmul")
+    if importlib.import_module("cuda.tile._backends.xpu")._detected_chip() != "bmg":
+        pytest.skip("BF16 prefetch preset targets BMG")
+    monkeypatch.delenv("CUTILE_XPU_PREFETCH", raising=False)
+    monkeypatch.setattr(module, "device_limits", lambda device: (32, 24 << 20))
+    set_all_seeds(123)
+    lhs = torch.randint(-3, 4, (2560, 4096), device=DEVICE).to(torch.bfloat16)
+    rhs = torch.randint(-3, 4, (4096, 4096), device=DEVICE).to(lhs.dtype)
+    with patch.object(module.ct, "launch", wraps=module.ct.launch) as launch:
+        actual = module.matmul(lhs, rhs)
+    assert launch.call_args.args[3][8] == module.PREFETCHED.group_m
+    expected = (lhs.float() @ rhs.float()).to(lhs.dtype)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("transpose_rhs", [False, True])
+def test_matmul_rejects_mismatched_reduction(transpose_rhs):
+    from cutile_xpu_utils import linear
+    from cutile_xpu_utils import matmul
+
+    lhs = torch.empty((32, 64), device=DEVICE, dtype=torch.bfloat16)
+    rhs = torch.empty((32, 32), device=DEVICE, dtype=lhs.dtype)
+    with pytest.raises(ValueError):
+        matmul(lhs, rhs, transpose_rhs=transpose_rhs)
+    layer = torch.nn.Linear(32, 32, device=DEVICE, dtype=lhs.dtype)
+    with pytest.raises(ValueError):
+        linear(lhs, layer)
 
 
 @pytest.mark.parametrize(
     ("rows", "reduction", "override", "short_k", "expected"),
     [
-        (1024, 64, None, True, "auto"),
-        (1024, 32, None, True, None),
+        (1024, 64, None, True, {0: 1, 1: 1}),
+        (1024, 32, None, True, {}),
         (1000, 64, None, False, None),
         (1024, 64, "off", True, None),
     ],
@@ -482,6 +667,7 @@ def test_short_k_prefetch_default(
     from cuda.tile._backends.xpu import normalize_options
 
     module = importlib.import_module("cutile_xpu_utils.matmul")
+    monkeypatch.setenv("CUTILE_XPU_ARCH", "bmg")
     if override is None:
         monkeypatch.delenv("CUTILE_XPU_PREFETCH", raising=False)
     else:
@@ -493,7 +679,11 @@ def test_short_k_prefetch_default(
     def check_launch(*args):
         options = normalize_options(current_options())
         assert options.assume_in_bounds is short_k
-        assert options.prefetch == expected
+        assert options.prefetch == (
+            None
+            if expected is None
+            else normalize_options({"prefetch": expected}).prefetch
+        )
 
     with patch.object(module.ct, "launch", side_effect=check_launch) as launch:
         module.matmul(lhs, rhs)
@@ -624,3 +814,25 @@ def test_linear_post_op_specializes_scalar_arguments():
         for scale in (0.5, -2.0, 0.5):
             actual = linear(x, layer, post_op=_scale_tile, post_op_args=(scale,))
             torch.testing.assert_close(actual, expected * scale)
+
+
+def _original_sigmoid_scale_residual(value, dtype, args):
+    (scale,) = args
+    gate = round_to_dtype(sigmoid(value), dtype)
+    return round_to_dtype(gate * scale, dtype) + value
+
+
+@pytest.mark.parametrize("scale", (2.0, 3.0))
+def test_bf16_sigmoid_scale_residual_domain(scale):
+    epilogue = runpy.run_path(
+        str(KERNELS / "level2/70_Gemm_Sigmoid_Scaling_ResidualAdd.py")
+    )["_sigmoid_scale_residual"]
+    values = torch.arange(1 << 16, dtype=torch.int32, device=DEVICE).to(torch.int16)
+    values = values.view(torch.bfloat16)
+    expected = unary(values, _original_sigmoid_scale_residual, (scale,))
+    actual = unary(values, epilogue, (scale,))
+    torch.testing.assert_close(actual.isnan(), expected.isnan())
+    keep = ~expected.isnan()
+    torch.testing.assert_close(
+        actual.view(torch.int16)[keep], expected.view(torch.int16)[keep]
+    )

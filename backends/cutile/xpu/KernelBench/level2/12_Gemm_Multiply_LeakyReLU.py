@@ -1,3 +1,4 @@
+from cutile_xpu_utils import Prefetch
 from cutile_xpu_utils import linear
 from cutile_xpu_utils.elementwise import leaky_relu
 from cutile_xpu_utils.elementwise import round_to_dtype
@@ -24,8 +25,6 @@ class Model(nn.Module):
             self.gemm,
             post_op=_multiply_leaky_relu,
             post_op_args=(self.multiplier, self.leaky_relu.negative_slope),
-            prefer_unrolled_k=True,
             autotune_prefetch=x.dtype == float16,
-            prefetch_lookahead=(2, 2),
-            load_tile_a=(32, 32),
+            prefetch=Prefetch((2, 2), (32, 32)),
         )

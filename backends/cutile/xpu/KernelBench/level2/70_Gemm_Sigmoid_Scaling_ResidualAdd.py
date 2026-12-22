@@ -1,14 +1,33 @@
+import cuda.tile as ct
+from cutile_xpu_utils import Prefetch
 from cutile_xpu_utils import linear
 from cutile_xpu_utils.elementwise import round_to_dtype
 from cutile_xpu_utils.elementwise import sigmoid
-from torch import bfloat16
 from torch import nn
+
+_PREFETCH_TILES = ((16, 16), (16, 16))
+_PREFETCH_POLICIES = (
+    Prefetch((1, 1), (32, 32), _PREFETCH_TILES),
+    Prefetch((1, 1), (32, 32), _PREFETCH_TILES, cached_loads=(1,)),
+    Prefetch((1, 2), (32, 32), _PREFETCH_TILES, cached_loads=(1,)),
+)
 
 
 def _sigmoid_scale_residual(value, dtype, args):
     (scale,) = args
-    gate = round_to_dtype(sigmoid(value), dtype)
-    return round_to_dtype(gate * scale, dtype) + value
+    if dtype == ct.bfloat16:
+        gate = ct.truediv(
+            1.0,
+            1.0 + ct.exp2(value * -1.4426950408889634),
+            rounding_mode=ct.RoundingMode.APPROX,
+        )
+    else:
+        gate = sigmoid(value)
+    gate = round_to_dtype(gate, dtype)
+    scaled = gate * scale
+    if dtype != ct.bfloat16 or scale != 2.0:
+        scaled = round_to_dtype(scaled, dtype)
+    return scaled + value
 
 
 class Model(nn.Module):
@@ -23,8 +42,5 @@ class Model(nn.Module):
             self.gemm,
             post_op=_sigmoid_scale_residual,
             post_op_args=(self.scaling_factor,),
-            autotune_prefetch=x.dtype == bfloat16,
-            prefetch_lookahead=(1, 1),
-            load_tile_a=(32, 16),
-            prefetch_tiles=((16, 16), (16, 16)),
+            prefetch=_PREFETCH_POLICIES,
         )

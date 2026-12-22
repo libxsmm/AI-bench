@@ -24,6 +24,7 @@ def _is_narrow_chain(rows, hidden, last) -> bool:
     return (
         elem == 2
         and len(hidden) >= 2
+        and rows.shape[1] == hidden[0].in_features
         and rows.shape[0] >= 512
         and 512 <= width <= 2048
         and all(layer.out_features == width for layer in hidden)

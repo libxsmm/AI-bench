@@ -59,7 +59,7 @@ uv sync --python 3.12 --extra cutile-cpu
 # CPU + CuTile and Triton-CPU backends
 uv sync --python 3.12 --extra cutile-cpu --extra triton-cpu
 
-# XPU + CuTile helpers (also requires an XPU-capable cuTile build, see below)
+# XPU + CuTile backend (builds from source; see prerequisites below)
 uv sync --python 3.12 --extra xpu --extra cutile-xpu
 
 # CPU + MLIR backend
@@ -90,20 +90,19 @@ dumps, and `CUDA_TILE_CACHE_DIR=off` to disable CuTile's disk cache.
 
 ### CuTile XPU installation and runtime
 
-CuTile XPU support is experimental and requires an XPU-capable build of
-`cuda-tile` and the Intel GPU runtime. Follow the [XPU build guide](https://github.com/libxsmm/cutile-python/blob/xpu/backends/xpu/README.md)
-to build the compiler, then install that build into the AI-bench environment
-after syncing the `xpu` and `cutile-xpu` extras. For example, install a wheel
-built for XPU with:
+On Linux x86-64, install Clang/LLD and set up Level Zero, `ocloc`, and SYCL
+as described in the [CuTile XPU prerequisites](https://github.com/libxsmm/cutile-python/blob/e23795fa083712062f2ce983afecd4740566a468/backends/xpu/README.md#prerequisites).
+Then, from the AI-bench repository root:
 
 ```bash
-uv pip install --python .venv/bin/python --no-deps /path/to/xpu/cuda_tile-*.whl
+uv sync --python 3.12 --extra xpu --extra cutile-xpu
 uv run --no-sync ai-bench --xpu --cutile
 ```
 
-The CPU wheel in the default package feed does not provide the XPU compiler.
-A regular `uv sync` may remove the separately installed compiler; use
-`uv sync --inexact` to preserve it. The XPU CI script does this automatically.
+The first sync builds the pinned cuTile revision and its LLVM/MLIR toolchain.
+No separate cuTile checkout, wheel install, or system CUDA Toolkit is needed.
+To use `.venv-xpu` instead of `.venv`, export `UV_PROJECT_ENVIRONMENT=.venv-xpu`
+before running both commands.
 
 Selected kernel launches use `prefetch="auto"` with a prefetch-enabled cuTile
 XPU build. cuTile times candidates on the first launch of each specialization

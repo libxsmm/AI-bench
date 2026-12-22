@@ -81,6 +81,7 @@ cutile-cpu = [
   "shared-cpu-utils", # Shared allocator used by CPU kernel helpers.
 ]
 cutile-xpu = [
+  "cuda-tile; python_version >= '3.12' and python_version < '3.16'",
   "cutile-xpu-utils", # Local kernel helper package (see: backends/utils).
 ]
 helion-mlir = [
@@ -133,13 +134,27 @@ conflicts = [
     { extra = "xpu" },
     { extra = "cuda" },
     { extra = "cutile-cpu" },
+  ],
+  [
+    { extra = "cpu" },
+    { extra = "cuda" },
+    { extra = "cutile-xpu" },
+  ],
+  [
+    { extra = "cutile-cpu" },
+    { extra = "cutile-xpu" },
+  ],
+  [
+    { extra = "mlir" },
+    { extra = "helion-mlir" },
   ]
 ]
 
 [tool.uv.sources]
+cuda-tile = { git = "https://github.com/libxsmm/cutile-python", rev = "e23795fa083712062f2ce983afecd4740566a468", extra = "cutile-xpu" }
 torch = { index = "pytorch" }
 triton = { git = "https://github.com/triton-lang/triton-cpu.git", rev = "7798748" }
-lighthouse = { git = "https://github.com/llvm/lighthouse", rev = "46e5b44" }
+lighthouse = { git = "https://github.com/llvm/lighthouse", rev = "b2956a0" }
 mlir-python-bindings = { index = "eudsl" }
 helion-mlir-backend = { git = "https://github.com/libxsmm/helion-mlir-backend", rev = "01ba1c8" }
 triton-cpu-utils = { path = "backends/utils/triton_cpu_utils", editable = true }
@@ -147,6 +162,18 @@ helion-mlir-cpu-utils = { path = "backends/utils/helion_mlir_cpu_utils", editabl
 cutile-cpu-utils = { path = "backends/utils/cutile_cpu_utils", editable = true }
 cutile-xpu-utils = { path = "backends/utils/cutile_xpu_utils", editable = true }
 shared-cpu-utils = { path = "backends/utils/shared_cpu_utils", editable = true }
+
+[tool.uv.extra-build-dependencies]
+cuda-tile = [
+  "cmake>=3.24,<4",
+  "ninja",
+  "nanobind>=2.9,<3",
+  "pybind11>=2.13.1",
+  "cuda-toolkit[cudart,nvvm]>=13.2,<13.6; sys_platform == 'linux'",
+]
+
+[tool.uv.extra-build-variables]
+cuda-tile = { CUTILE_BUILD_VARIANT = "xpu" }
 
 [[tool.uv.index]]
 name = "pytorch"

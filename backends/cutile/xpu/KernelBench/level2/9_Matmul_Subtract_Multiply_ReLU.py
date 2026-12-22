@@ -1,3 +1,4 @@
+from cutile_xpu_utils import Prefetch
 from cutile_xpu_utils import linear
 from cutile_xpu_utils.elementwise import relu
 from cutile_xpu_utils.elementwise import round_to_dtype
@@ -25,6 +26,5 @@ class Model(nn.Module):
             post_op=_subtract_multiply_relu,
             post_op_args=(self.subtract_value, self.multiply_value),
             autotune_prefetch=x.element_size() == 2,
-            prefetch_lookahead=(1, 2),
-            load_tile_a=(32, 32),
+            prefetch=Prefetch((1, 2), (32, 32)),
         )

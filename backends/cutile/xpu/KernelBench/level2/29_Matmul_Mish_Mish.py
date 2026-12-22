@@ -1,7 +1,7 @@
 import cuda.tile as ct
+from cutile_xpu_utils import Prefetch
 from cutile_xpu_utils import linear
 from cutile_xpu_utils.elementwise import round_to_dtype
-from torch import bfloat16
 from torch import nn
 
 
@@ -27,5 +27,8 @@ class Model(nn.Module):
 
     def forward(self, x):
         return linear(
-            x, self.linear, post_op=_mish_twice, autotune_prefetch=x.dtype == bfloat16
+            x,
+            self.linear,
+            post_op=_mish_twice,
+            prefetch=Prefetch((1, 2), (32, 32), ((16, 16), (8, 32))),
         )
